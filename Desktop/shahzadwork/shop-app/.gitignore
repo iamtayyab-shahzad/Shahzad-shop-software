@@ -1,0 +1,4 @@
+node_modules/
+data/
+tools/license-generator/private-key.pem
+tools/license-generator/license-log.csv

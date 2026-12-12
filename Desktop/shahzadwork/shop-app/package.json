@@ -1,0 +1,16 @@
+{
+  "name": "shop-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline shop manager for cash and installment sales",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/engine.test.js tests/money.test.js tests/license.test.js tests/api.test.js",
+    "license:keygen": "node tools/license-generator/keygen.js",
+    "license:make": "node tools/license-generator/generate.js"
+  }
+}
