@@ -22,7 +22,8 @@ const MIME = {
 const BACKUP_KEEP = 60;
 
 // Routes that are allowed even when the license is not valid.
-const ALWAYS_ALLOWED_WRITES = new Set(['/api/license', '/api/backup']);
+const ALWAYS_ALLOWED_WRITES = new Set(['/api/license', '/api/backup', '/api/backup/test', '/api/settings/backup']);
+const SECOND_COPY_KEEP = 30;
 
 export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 0, host = '127.0.0.1' }) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -53,16 +54,73 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     return result;
   }
 
+  // Second copy: a folder the owner chooses, e.g. inside Google Drive for desktop.
+  const settingsFile = path.join(dataDir, 'settings.json');
+  const readSettings = () => (fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {});
+  const writeSettings = (s) => fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2));
+
+  // Returns null when the folder can be used, otherwise a plain-English reason.
+  function checkFolder(folder) {
+    if (!folder) return 'No backup folder is chosen yet.';
+    if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
+      return 'The backup folder is missing. Check that Google Drive is running and the folder still exists.';
+    }
+    const probe = path.join(folder, `.shop-write-test-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, 'ok');
+      fs.rmSync(probe, { force: true });
+      return null;
+    } catch {
+      return 'The program cannot write to the backup folder. Check its permissions.';
+    }
+  }
+
+  function copyToSecondPlace(file, folder, today, stamp) {
+    const dest = path.join(folder, `shop-backup-${today}-${stamp}.db`);
+    fs.copyFileSync(file, dest);
+    const old = fs.readdirSync(folder)
+      .filter((f) => /^shop-backup-.*\.db$/.test(f))
+      .sort();
+    for (const name of old.slice(0, Math.max(0, old.length - SECOND_COPY_KEEP))) {
+      fs.rmSync(path.join(folder, name), { force: true });
+    }
+    return dest;
+  }
+
   function backupNow(reason = 'manual') {
     const today = todayFn();
-    const file = path.join(backupDir, `shop-${today}-${Date.now()}.db`);
+    const stamp = Date.now();
+    const file = path.join(backupDir, `shop-${today}-${stamp}.db`);
     store.backupTo(file);
-    // Keep only the newest backups.
+    // Keep only the newest local backups.
     const files = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db')).sort();
     for (const old of files.slice(0, Math.max(0, files.length - BACKUP_KEEP))) {
       fs.rmSync(path.join(backupDir, old), { force: true });
     }
-    return { file, reason };
+
+    const result = { file, reason, copied: false, copiedTo: null, copyError: null };
+    const settings = readSettings();
+    if (!settings.backupFolder) {
+      result.copyError = checkFolder('');
+    } else {
+      const problem = checkFolder(settings.backupFolder);
+      if (problem) {
+        result.copyError = problem;
+      } else {
+        try {
+          result.copiedTo = copyToSecondPlace(file, settings.backupFolder, today, stamp);
+          result.copied = true;
+        } catch (err) {
+          result.copyError = `Copy failed: ${err.message}`;
+        }
+      }
+    }
+    // Remember the last result so the home screen can show it.
+    writeSettings({
+      ...settings,
+      lastBackup: { at: new Date(stamp).toISOString(), reason, copied: result.copied, copyError: result.copyError },
+    });
+    return result;
   }
 
   // Automatic backup once a day, when the program starts or is used.
@@ -107,6 +165,25 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     }
     if (url.pathname === '/api/backup' && method === 'POST') {
       return send(200, backupNow('manual'));
+    }
+    if (url.pathname === '/api/backup/test' && method === 'POST') {
+      // Same as a manual backup; the answer says whether the second copy worked.
+      return send(200, backupNow('test'));
+    }
+    if (url.pathname === '/api/settings/backup' && method === 'GET') {
+      const s = readSettings();
+      return send(200, {
+        folder: s.backupFolder || null,
+        problem: checkFolder(s.backupFolder || ''),
+        lastBackup: s.lastBackup || null,
+      });
+    }
+    if (url.pathname === '/api/settings/backup' && method === 'PUT') {
+      const folder = String(body.folder || '').trim();
+      const problem = checkFolder(folder);
+      if (problem) return send(400, { error: problem });
+      writeSettings({ ...readSettings(), backupFolder: folder });
+      return send(200, { folder });
     }
 
     // ---- Home and reports ----
