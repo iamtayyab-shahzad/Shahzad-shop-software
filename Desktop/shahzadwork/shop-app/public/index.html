@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shop Manager - Settings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Shop Manager</h1>
+    <nav><a href="/" class="active">Settings</a></nav>
+  </header>
+
+  <main>
+    <section class="card" id="license-card">
+      <h2>License</h2>
+      <p id="license-text">Checking...</p>
+    </section>
+
+    <section class="card">
+      <h2>Backup</h2>
+      <p>Every backup is saved on this computer. If you choose a folder below, a copy is also saved there, for example inside Google Drive.</p>
+
+      <div id="backup-status" class="status">Checking...</div>
+
+      <label for="folder">Backup folder</label>
+      <div class="row">
+        <input id="folder" type="text" placeholder="G:\My Drive\ShopBackups">
+        <button id="save-folder" type="button">Save folder</button>
+      </div>
+      <p id="folder-message" class="message" role="status"></p>
+
+      <div class="row">
+        <button id="test-backup" type="button" class="secondary">Make a backup now</button>
+      </div>
+      <p id="backup-message" class="message" role="status"></p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

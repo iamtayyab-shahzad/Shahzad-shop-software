@@ -91,6 +91,17 @@ test('if the Drive folder disappears, the backup still saves locally and the err
   assert.match(status.problem, /missing/);
 });
 
+test('the Settings page is served with its script and style', async () => {
+  const page = await fetch(base + '/');
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /Backup folder/);
+  assert.match(html, /<script src="app.js">/);
+  assert.equal((await fetch(base + '/app.js')).status, 200);
+  assert.equal((await fetch(base + '/style.css')).status, 200);
+  assert.equal((await fetch(base + '/../package.json')).status, 404, 'files outside public are not served');
+});
+
 test('only the newest 30 copies are kept in the Drive folder', async () => {
   await call('PUT', '/api/settings/backup', { folder: driveDir });
   for (let i = 0; i < 35; i++) {
