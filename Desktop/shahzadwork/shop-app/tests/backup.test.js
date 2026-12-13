@@ -91,15 +91,54 @@ test('if the Drive folder disappears, the backup still saves locally and the err
   assert.match(status.problem, /missing/);
 });
 
-test('the Settings page is served with its script and style', async () => {
+test('the app page is served with every screen script and the style', async () => {
   const page = await fetch(base + '/');
   assert.equal(page.status, 200);
   const html = await page.text();
-  assert.match(html, /Backup folder/);
-  assert.match(html, /<script src="app.js">/);
-  assert.equal((await fetch(base + '/app.js')).status, 200);
+  assert.match(html, /<script type="module" src="\/js\/main.js">/);
+  const screens = ['main', 'lib', 'screens/home', 'screens/sale-new', 'screens/sale', 'screens/lists',
+    'screens/customers', 'screens/customer-picker', 'screens/products', 'screens/stock',
+    'screens/expenses', 'screens/reports', 'screens/settings'];
+  for (const s of screens) {
+    const r = await fetch(`${base}/js/${s}.js`);
+    assert.equal(r.status, 200, `${s}.js is served`);
+    assert.match(r.headers.get('content-type'), /javascript/);
+  }
+  assert.equal((await fetch(base + '/shared/engine.js')).status, 200, 'the rules file is served for the live preview');
+  assert.match(await (await fetch(base + '/js/screens/settings.js')).text(), /Backup folder/);
   assert.equal((await fetch(base + '/style.css')).status, 200);
   assert.equal((await fetch(base + '/../package.json')).status, 404, 'files outside public are not served');
+});
+
+test('a settings file saved by Windows PowerShell (with a BOM) is read and the program still starts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-bom-'));
+  fs.writeFileSync(path.join(dir, 'settings.json'), '﻿' + JSON.stringify({ backupFolder: driveDir }));
+  const app2 = createApp({ dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
+  const port = await app2.listen();
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/settings/backup`);
+    const data = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(data.folder, driveDir);
+  } finally {
+    await app2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a damaged settings file does not stop the program from starting', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-broken-'));
+  fs.writeFileSync(path.join(dir, 'settings.json'), '{ this is not json');
+  const app2 = createApp({ dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
+  const port = await app2.listen();
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/settings/backup`);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).folder, null);
+  } finally {
+    await app2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('only the newest 30 copies are kept in the Drive folder', async () => {

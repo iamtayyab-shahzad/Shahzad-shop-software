@@ -3,9 +3,36 @@
 // so a half-saved sale can never happen.
 import { DatabaseSync } from 'node:sqlite';
 import {
-  createPlan, applyPayment, payoffFigures, closeAllRows, extendPlan,
-  currentInstallment, addMonths, MAX_MONTHS, MAX_EXTEND, RATE_PERCENT,
+  createPlan, applyPayment, payoffFigures, closeAllRows, extendPlan, earlyFinishFigures, shortenPlan, lowestMonths,
+  currentInstallment, dueByDate, addMonths, MAX_MONTHS, MAX_EXTEND, RATE_PERCENT,
 } from '../shared/engine.js';
+import { formatMoney } from '../shared/money.js';
+
+export const MAX_IMAGE_BYTES = 3_000_000;
+
+// "Rs 30,000" for messages (money is stored in minor units, 100 = 1 rupee).
+function rsText(minor) {
+  const s = formatMoney(minor);
+  return `Rs ${s.endsWith('.00') ? s.slice(0, -3) : s}`;
+}
+
+// Phone numbers are compared without spaces, dashes or brackets, and +92 counts the
+// same as 0, so "0300-1234567" and "+92 300 1234567" are the same number.
+export function phoneKey(phone) {
+  let digits = String(phone ?? '').replace(/[\s\-().]/g, '');
+  if (digits.startsWith('+')) digits = digits.slice(1);
+  if (digits.startsWith('0092')) digits = digits.slice(2);
+  if (digits.startsWith('92') && digits.length === 12) digits = `0${digits.slice(2)}`;
+  return digits;
+}
+
+// Tells the picture type from the file's first bytes. Returns null if it is not a picture.
+export function imageMime(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
 
 const SCHEMA = `
 PRAGMA foreign_keys = ON;
@@ -29,6 +56,13 @@ CREATE TABLE IF NOT EXISTS variants (
   cash_price INTEGER NOT NULL,
   stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
   active INTEGER NOT NULL DEFAULT 1
+);
+-- One picture per product, kept inside the database so every backup includes it.
+CREATE TABLE IF NOT EXISTS product_images (
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL,
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS stock_moves (
   id INTEGER PRIMARY KEY,
@@ -178,7 +212,7 @@ function whole(value, name, { min = 0 } = {}) {
 }
 
 function isoDate(value, name) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? ''))) fail(`${name} must look like 2026-12-31`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value ?? ''))) fail(`${name}: type a correct date, like 25-12-2026`);
   const [y, m, d] = value.split('-').map(Number);
   const check = new Date(Date.UTC(y, m - 1, d));
   if (check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) fail(`${name} is not a real date`);
@@ -189,6 +223,17 @@ export class Store {
   constructor(file) {
     this.db = new DatabaseSync(file);
     this.db.exec(SCHEMA);
+    // Upgrade older databases in place (no data is lost).
+    const saleCols = this.all('PRAGMA table_info(sales)').map((c) => c.name);
+    if (!saleCols.includes('returned_on')) this.db.exec('ALTER TABLE sales ADD COLUMN returned_on TEXT');
+    // Months the 4% is charged for. Empty means "same as months" (no favour months given).
+    if (!saleCols.includes('charged_months')) this.db.exec('ALTER TABLE sales ADD COLUMN charged_months INTEGER');
+    // Deleted products and categories that have old records are only marked, never removed,
+    // so old sales and supplier records keep their names.
+    for (const t of ['products', 'categories']) {
+      const cols = this.all(`PRAGMA table_info(${t})`).map((c) => c.name);
+      if (!cols.includes('deleted')) this.db.exec(`ALTER TABLE ${t} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`);
+    }
   }
 
   close() {
@@ -224,20 +269,41 @@ export class Store {
 
   addCategory(input) {
     const name = text(input.name, 'Category name');
-    const exists = this.one('SELECT id FROM categories WHERE name = ?', name);
+    const exists = this.one('SELECT id, deleted FROM categories WHERE name = ?', name);
+    if (exists && exists.deleted) {
+      this.run('UPDATE categories SET deleted = 0 WHERE id = ?', exists.id);
+      return exists.id;
+    }
     if (exists) fail(`Category "${name}" already exists`);
     return Number(this.run('INSERT INTO categories (name) VALUES (?)', name).lastInsertRowid);
   }
 
   renameCategory(id, input) {
     const name = text(input.name, 'Category name');
+    if (!this.one('SELECT id FROM categories WHERE id = ?', id)) fail('Category not found');
+    const clash = this.one('SELECT id, deleted FROM categories WHERE name = ? AND id != ?', name, id);
+    if (clash && !clash.deleted) fail(`Category "${name}" already exists`);
+    // A deleted category with that name only keeps old records: give it another name.
+    if (clash) this.run('UPDATE categories SET name = ? WHERE id = ?', `${name} (deleted ${clash.id})`, clash.id);
     this.run('UPDATE categories SET name = ? WHERE id = ?', name, id);
+    return true;
+  }
+
+  // Only an empty category can be deleted, so no product is ever lost.
+  deleteCategory(id) {
+    const cat = this.one('SELECT name FROM categories WHERE id = ?', id);
+    if (!cat) fail('Category not found');
+    const n = this.one('SELECT COUNT(*) AS n FROM products WHERE category_id = ? AND deleted = 0', id).n;
+    if (n > 0) fail(`Cannot delete "${cat.name}": it has ${n} product(s). Move or delete them first.`);
+    const old = this.one('SELECT COUNT(*) AS n FROM products WHERE category_id = ?', id).n;
+    if (old > 0) this.run('UPDATE categories SET deleted = 1 WHERE id = ?', id);
+    else this.run('DELETE FROM categories WHERE id = ?', id);
     return true;
   }
 
   addProduct(input) {
     const categoryId = whole(input.categoryId, 'Category', { min: 1 });
-    if (!this.one('SELECT id FROM categories WHERE id = ?', categoryId)) fail('Category not found');
+    if (!this.one('SELECT id FROM categories WHERE id = ? AND deleted = 0', categoryId)) fail('Category not found');
     const name = text(input.name, 'Product name');
     return Number(this.run('INSERT INTO products (category_id, name) VALUES (?, ?)', categoryId, name).lastInsertRowid);
   }
@@ -247,6 +313,7 @@ export class Store {
     if (!current) fail('Product not found');
     const name = input.name !== undefined ? text(input.name, 'Product name') : current.name;
     const categoryId = input.categoryId !== undefined ? whole(input.categoryId, 'Category', { min: 1 }) : current.category_id;
+    if (!this.one('SELECT id FROM categories WHERE id = ? AND deleted = 0', categoryId)) fail('Category not found');
     const active = input.active !== undefined ? (input.active ? 1 : 0) : current.active;
     this.run('UPDATE products SET name = ?, category_id = ?, active = ? WHERE id = ?', name, categoryId, active, id);
     return true;
@@ -284,24 +351,70 @@ export class Store {
     return true;
   }
 
-  adjustStock(variantId, input) {
-    const qty = whole(input.qty, 'Quantity');
-    if (qty === 0) fail('Quantity cannot be zero');
-    const reason = text(input.reason, 'Reason (for example: counted, damaged, lost)');
-    const date = isoDate(input.date, 'Date');
-    this.tx(() => {
-      const v = this.one('SELECT stock FROM variants WHERE id = ?', variantId);
-      if (!v) fail('Variety not found');
-      if (v.stock + qty < 0) fail(`Stock cannot go below 0 (now ${v.stock})`);
-      this.run('UPDATE variants SET stock = stock + ? WHERE id = ?', qty, variantId);
-      this.run('INSERT INTO stock_moves (variant_id, qty, reason, move_date) VALUES (?, ?, ?, ?)', variantId, qty, reason, date);
+  // Delete a product. Not allowed while any of it is still in the shop. A product with old
+  // sales or stock entries is only marked deleted (so those records keep their names);
+  // one that was never bought or sold is removed completely.
+  deleteProduct(id) {
+    return this.tx(() => {
+      const p = this.one('SELECT id, name FROM products WHERE id = ? AND deleted = 0', id);
+      if (!p) fail('Product not found');
+      const stock = Number(this.one('SELECT COALESCE(SUM(stock), 0) AS n FROM variants WHERE product_id = ?', id).n);
+      if (stock > 0) {
+        fail(`Cannot delete "${p.name}": ${stock} still in the shop. Sell them, or fix or delete its stock entries in "Bought from" first.`);
+      }
+      const used = this.one(
+        `SELECT 1 AS x FROM sale_items si JOIN variants v ON v.id = si.variant_id WHERE v.product_id = ?
+         UNION SELECT 1 FROM purchase_items pi JOIN variants v ON v.id = pi.variant_id WHERE v.product_id = ? LIMIT 1`,
+        id, id,
+      );
+      if (used) {
+        this.run('UPDATE products SET deleted = 1, active = 0 WHERE id = ?', id);
+        this.run('UPDATE variants SET active = 0 WHERE product_id = ?', id);
+      } else {
+        this.run('DELETE FROM stock_moves WHERE variant_id IN (SELECT id FROM variants WHERE product_id = ?)', id);
+        this.run('DELETE FROM variants WHERE product_id = ?', id);
+        this.run('DELETE FROM product_images WHERE product_id = ?', id);
+        this.run('DELETE FROM products WHERE id = ?', id);
+      }
+      return true;
     });
+  }
+
+  // ---------- Product pictures ----------
+  // data: the picture bytes (Buffer). Only JPEG, PNG and WebP are accepted, checked by
+  // the file's first bytes (not by its name), and at most MAX_IMAGE_BYTES.
+  setProductImage(productId, data) {
+    if (!this.one('SELECT id FROM products WHERE id = ?', productId)) fail('Product not found');
+    if (!Buffer.isBuffer(data) || data.length === 0) fail('No picture was sent');
+    if (data.length > MAX_IMAGE_BYTES) fail(`Picture is too big (more than ${MAX_IMAGE_BYTES / 1e6} MB)`);
+    const mime = imageMime(data);
+    if (!mime) fail('This file is not a picture. Use a JPG, PNG or WebP picture');
+    this.run(
+      `INSERT INTO product_images (product_id, mime, data, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(product_id) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`,
+      productId, mime, data, new Date().toISOString(),
+    );
     return true;
   }
 
+  removeProductImage(productId) {
+    this.run('DELETE FROM product_images WHERE product_id = ?', productId);
+    return true;
+  }
+
+  productImage(productId) {
+    const row = this.one('SELECT mime, data FROM product_images WHERE product_id = ?', productId);
+    return row ? { mime: row.mime, data: Buffer.from(row.data) } : null;
+  }
+
   catalog() {
-    const categories = this.all('SELECT id, name FROM categories ORDER BY name COLLATE NOCASE');
-    const products = this.all('SELECT id, category_id, name, active FROM products ORDER BY name COLLATE NOCASE');
+    const categories = this.all('SELECT id, name FROM categories WHERE deleted = 0 ORDER BY name COLLATE NOCASE');
+    const products = this.all(
+      `SELECT p.id, p.category_id, p.name, p.active, i.updated_at AS image_version
+       FROM products p LEFT JOIN product_images i ON i.product_id = p.id
+       WHERE p.deleted = 0
+       ORDER BY p.name COLLATE NOCASE`,
+    );
     const variants = this.all(
       'SELECT id, product_id, name, unit, supplier_cost, cash_price, stock, active FROM variants ORDER BY name COLLATE NOCASE',
     );
@@ -317,36 +430,61 @@ export class Store {
   sellableVariants() {
     return this.all(`
       SELECT v.id, v.name AS variant_name, v.unit, v.supplier_cost, v.cash_price, v.stock,
-             p.name AS product_name, c.name AS category_name
+             p.name AS product_name, c.name AS category_name,
+             p.id AS product_id, i.updated_at AS image_version
       FROM variants v
       JOIN products p ON p.id = v.product_id
       JOIN categories c ON c.id = p.category_id
-      WHERE v.active = 1 AND p.active = 1
+      LEFT JOIN product_images i ON i.product_id = p.id
+      WHERE v.active = 1 AND p.active = 1 AND p.deleted = 0
       ORDER BY c.name COLLATE NOCASE, p.name COLLATE NOCASE, v.name COLLATE NOCASE`);
   }
 
   // ---------- Suppliers and purchases ----------
 
+  // A supplier phone is required, must look like a phone number, and no two suppliers
+  // may share one (names may be the same). exceptId: the supplier being edited.
+  supplierPhone(value, exceptId = 0) {
+    const phone = text(value, 'Phone number');
+    const key = phoneKey(phone);
+    if (!/^\d{7,15}$/.test(key)) fail('Phone number: type only numbers, for example 0300-1234567');
+    const same = this.all('SELECT id, name, phone FROM suppliers WHERE active = 1 AND id != ?', exceptId)
+      .find((s) => phoneKey(s.phone) === key);
+    if (same) fail(`Supplier "${same.name}" already has the phone number ${same.phone}`);
+    return phone;
+  }
+
   addSupplier(input) {
     const name = text(input.name, 'Supplier name');
-    const id = this.run(
-      'INSERT INTO suppliers (name, phone, address) VALUES (?, ?, ?)',
-      name, text(input.phone, 'Phone', { required: false }), text(input.address, 'Address', { required: false }),
-    ).lastInsertRowid;
-    return Number(id);
+    const phone = this.supplierPhone(input.phone);
+    return Number(this.run('INSERT INTO suppliers (name, phone) VALUES (?, ?)', name, phone).lastInsertRowid);
   }
 
   updateSupplier(id, input) {
-    const cur = this.one('SELECT * FROM suppliers WHERE id = ?', id);
+    const cur = this.one('SELECT * FROM suppliers WHERE id = ? AND active = 1', id);
     if (!cur) fail('Supplier not found');
     this.run(
-      'UPDATE suppliers SET name = ?, phone = ?, address = ? WHERE id = ?',
+      'UPDATE suppliers SET name = ?, phone = ? WHERE id = ?',
       input.name !== undefined ? text(input.name, 'Supplier name') : cur.name,
-      input.phone !== undefined ? text(input.phone, 'Phone', { required: false }) : cur.phone,
-      input.address !== undefined ? text(input.address, 'Address', { required: false }) : cur.address,
+      input.phone !== undefined ? this.supplierPhone(input.phone, id) : cur.phone,
       id,
     );
     return true;
+  }
+
+  // A supplier the shop still owes money to cannot be deleted. One with old purchases or
+  // payments is only hidden, so past records and reports stay correct.
+  deleteSupplier(id) {
+    return this.tx(() => {
+      const cur = this.one('SELECT * FROM suppliers WHERE id = ? AND active = 1', id);
+      if (!cur) fail('Supplier not found');
+      const owed = this.supplierOwed(id);
+      if (owed > 0) fail(`Cannot delete ${cur.name}: the shop still has to pay ${rsText(owed)}. Pay it first, then delete.`);
+      const used = this.one('SELECT id FROM purchases WHERE supplier_id = ? UNION SELECT id FROM supplier_payments WHERE supplier_id = ? LIMIT 1', id, id);
+      if (used) this.run('UPDATE suppliers SET active = 0 WHERE id = ?', id);
+      else this.run('DELETE FROM suppliers WHERE id = ?', id);
+      return true;
+    });
   }
 
   supplierOwed(supplierId) {
@@ -356,7 +494,7 @@ export class Store {
   }
 
   listSuppliers() {
-    return this.all('SELECT id, name, phone, address FROM suppliers ORDER BY name COLLATE NOCASE').map((s) => ({
+    return this.all('SELECT id, name, phone FROM suppliers WHERE active = 1 ORDER BY name COLLATE NOCASE').map((s) => ({
       ...s,
       owed: this.supplierOwed(s.id),
     }));
@@ -366,7 +504,11 @@ export class Store {
     const supplier = this.one('SELECT * FROM suppliers WHERE id = ?', id);
     if (!supplier) fail('Supplier not found');
     const purchases = this.all(
-      'SELECT id, purchase_date, total, paid_now, note FROM purchases WHERE supplier_id = ? ORDER BY purchase_date DESC, id DESC',
+      `SELECT pu.id, pu.purchase_date, pu.total, pu.paid_now, pu.note,
+         (SELECT GROUP_CONCAT(p.name || ' - ' || v.name || ' x' || pi.qty, ', ')
+            FROM purchase_items pi JOIN variants v ON v.id = pi.variant_id JOIN products p ON p.id = v.product_id
+           WHERE pi.purchase_id = pu.id) AS items
+       FROM purchases pu WHERE pu.supplier_id = ? ORDER BY pu.purchase_date DESC, pu.id DESC`,
       id,
     );
     const payments = this.all(
@@ -376,13 +518,30 @@ export class Store {
     return { ...supplier, owed: this.supplierOwed(id), purchases, payments };
   }
 
+  // Every time stock of this product was bought: date, supplier, type, quantity, price.
+  productPurchases(productId) {
+    return this.all(
+      `SELECT pi.id AS item_id, pu.id AS purchase_id, pu.purchase_date, pu.supplier_id, s.name AS supplier_name, s.phone AS supplier_phone,
+         v.name AS variant_name, pi.qty, pi.unit_cost, pi.qty * pi.unit_cost AS amount
+       FROM purchase_items pi
+       JOIN purchases pu ON pu.id = pi.purchase_id
+       JOIN variants v ON v.id = pi.variant_id
+       LEFT JOIN suppliers s ON s.id = pu.supplier_id
+       WHERE v.product_id = ?
+       ORDER BY pu.purchase_date DESC, pu.id DESC`,
+      productId,
+    );
+  }
+
   // input: { supplierId?, date, paidNow, note, lines: [{ variantId, qty, unitCost }] }
   addPurchase(input) {
     const date = isoDate(input.date, 'Date');
     const lines = input.lines || [];
     if (lines.length === 0) fail('Add at least one item');
-    const supplierId = input.supplierId ? whole(input.supplierId, 'Supplier', { min: 1 }) : null;
-    if (supplierId && !this.one('SELECT id FROM suppliers WHERE id = ?', supplierId)) fail('Supplier not found');
+    // Every stock entry must name its supplier, so the cost and the money owed are always known.
+    if (!input.supplierId) fail('Choose the supplier you bought this stock from');
+    const supplierId = whole(input.supplierId, 'Supplier', { min: 1 });
+    if (!this.one('SELECT id FROM suppliers WHERE id = ? AND active = 1', supplierId)) fail('Supplier not found');
 
     return this.tx(() => {
       let total = 0;
@@ -397,8 +556,6 @@ export class Store {
       });
       const paidNow = whole(input.paidNow ?? 0, 'Paid now');
       if (paidNow > total) fail('Paid now cannot be more than the total');
-      if (paidNow > 0 && !supplierId) fail('Choose a supplier to record a payment');
-      if (total > 0 && !supplierId && paidNow < total) fail('Choose a supplier to keep the amount as credit');
 
       const purchaseId = Number(this.run(
         'INSERT INTO purchases (supplier_id, purchase_date, total, paid_now, note) VALUES (?, ?, ?, ?, ?)',
@@ -410,7 +567,13 @@ export class Store {
           'INSERT INTO purchase_items (purchase_id, variant_id, qty, unit_cost) VALUES (?, ?, ?, ?)',
           purchaseId, l.variantId, l.qty, l.unitCost,
         );
-        this.run('UPDATE variants SET stock = stock + ?, supplier_cost = ? WHERE id = ?', l.qty, l.unitCost, l.variantId);
+        // Supplier price becomes the AVERAGE cost of the items in stock: old items at their
+        // old cost plus the new items at this supplier's cost. Sales and stock value use it.
+        const cur = this.one('SELECT stock, supplier_cost FROM variants WHERE id = ?', l.variantId);
+        const have = Math.max(0, cur.stock);
+        const avg = have === 0 ? l.unitCost
+          : Math.round((have * cur.supplier_cost + l.qty * l.unitCost) / (have + l.qty));
+        this.run('UPDATE variants SET stock = stock + ?, supplier_cost = ? WHERE id = ?', l.qty, avg, l.variantId);
         this.run(
           'INSERT INTO stock_moves (variant_id, qty, reason, ref, move_date) VALUES (?, ?, ?, ?, ?)',
           l.variantId, l.qty, 'purchase', `purchase ${purchaseId}`, date,
@@ -427,7 +590,7 @@ export class Store {
     const date = isoDate(input.date, 'Date');
     return this.tx(() => {
       const owed = this.supplierOwed(id);
-      if (amount > owed) fail(`The shop owes only ${owed} to this supplier`);
+      if (amount > owed) fail(`The shop owes only ${rsText(owed)} to this supplier`);
       return Number(this.run(
         'INSERT INTO supplier_payments (supplier_id, pay_date, amount, note) VALUES (?, ?, ?, ?)',
         id, date, amount, text(input.note, 'Note', { required: false }),
@@ -435,16 +598,133 @@ export class Store {
     });
   }
 
+  // ----- Fixing a stock entry that was typed wrongly -----
+  // The admin can change how many, the supplier price for one, and the date, or delete the
+  // entry. Stock and the average supplier price change with it, and so does what the shop
+  // owes the supplier. Money already paid is never lost:
+  //  - if the entry now costs LESS than was paid on it, the extra counts as paid towards this
+  //    supplier's other bills;
+  //  - if the shop has then paid the supplier more than it owes in total, the app records that
+  //    the supplier gave that money back (cash comes back into the shop).
+  // input: { qty, unitCost, date }
+  updatePurchaseItem(itemId, input, today = localToday()) {
+    return this.tx(() => {
+      const item = this.one('SELECT * FROM purchase_items WHERE id = ?', itemId);
+      if (!item) fail('Stock entry not found');
+      const pu = this.one('SELECT * FROM purchases WHERE id = ?', item.purchase_id);
+      const qty = input.qty !== undefined ? whole(input.qty, 'How many', { min: 1 }) : item.qty;
+      const unitCost = input.unitCost !== undefined ? whole(input.unitCost, 'Supplier price for one') : item.unit_cost;
+      const date = input.date !== undefined ? isoDate(input.date, 'Date') : pu.purchase_date;
+      if (qty === item.qty && unitCost === item.unit_cost && date === pu.purchase_date) fail('Nothing was changed.');
+      this.moveItemStock(item, qty, unitCost, today);
+      this.run('UPDATE purchase_items SET qty = ?, unit_cost = ? WHERE id = ?', qty, unitCost, itemId);
+      if (date !== pu.purchase_date) {
+        this.run('UPDATE purchases SET purchase_date = ? WHERE id = ?', date, pu.id);
+        this.run("UPDATE stock_moves SET move_date = ? WHERE ref = ? AND reason = 'purchase'", date, `purchase ${pu.id}`);
+      }
+      return this.afterPurchaseChange(pu.id, today);
+    });
+  }
+
+  deletePurchaseItem(itemId, today = localToday()) {
+    return this.tx(() => {
+      const item = this.one('SELECT * FROM purchase_items WHERE id = ?', itemId);
+      if (!item) fail('Stock entry not found');
+      this.moveItemStock(item, 0, item.unit_cost, today);
+      this.run('DELETE FROM purchase_items WHERE id = ?', itemId);
+      return this.afterPurchaseChange(item.purchase_id, today);
+    });
+  }
+
+  // Change stock and the average supplier price when an entry's quantity or price changes.
+  moveItemStock(item, newQty, newCost, today) {
+    const v = this.one(
+      `SELECT v.stock, v.supplier_cost, p.name || ' - ' || v.name AS label
+       FROM variants v JOIN products p ON p.id = v.product_id WHERE v.id = ?`,
+      item.variant_id,
+    );
+    const change = newQty - item.qty;
+    const newStock = v.stock + change;
+    if (newStock < 0) {
+      const sold = item.qty - v.stock;
+      fail(newQty === 0
+        ? `Cannot delete: only ${v.stock} of ${v.label} are in the shop now (the rest were sold). You can lower this entry to ${sold} or more.`
+        : `Only ${v.stock} of ${v.label} are in the shop now (the rest were sold). The lowest you can set this entry to is ${sold}.`);
+    }
+    // Value of the goods in stock: take out this entry as it was, put it back as it is now.
+    const value = v.stock * v.supplier_cost - item.qty * item.unit_cost + newQty * newCost;
+    let avg = v.supplier_cost;
+    if (newStock > 0) avg = Math.round(Math.max(0, value) / newStock);
+    else if (newQty > 0) avg = newCost;
+    this.run('UPDATE variants SET stock = ?, supplier_cost = ? WHERE id = ?', newStock, avg, item.variant_id);
+    if (change !== 0) {
+      this.run(
+        'INSERT INTO stock_moves (variant_id, qty, reason, ref, move_date) VALUES (?, ?, ?, ?, ?)',
+        item.variant_id, change, newQty === 0 ? 'stock entry deleted' : 'stock entry changed', `purchase ${item.purchase_id}`, today,
+      );
+    }
+  }
+
+  // After an entry changed: work out the new total, keep money already paid, and settle
+  // with the supplier if the shop has now paid more than it owes.
+  afterPurchaseChange(purchaseId, today) {
+    const pu = this.one('SELECT * FROM purchases WHERE id = ?', purchaseId);
+    const left = this.one('SELECT COUNT(*) AS n, COALESCE(SUM(qty * unit_cost), 0) AS total FROM purchase_items WHERE purchase_id = ?', purchaseId);
+    const total = Number(left.total);
+    const extraPaid = Math.max(0, pu.paid_now - total);
+    if (extraPaid > 0) {
+      // Money paid on this entry that is more than it now costs: keep it as paid to this supplier.
+      this.run(
+        'INSERT INTO supplier_payments (supplier_id, pay_date, amount, note) VALUES (?, ?, ?, ?)',
+        pu.supplier_id, pu.purchase_date, extraPaid, `Paid with stock entry of ${pu.purchase_date} (entry changed later)`,
+      );
+    }
+    if (Number(left.n) === 0) this.run('DELETE FROM purchases WHERE id = ?', purchaseId);
+    else this.run('UPDATE purchases SET total = ?, paid_now = ? WHERE id = ?', total, Math.min(pu.paid_now, total), purchaseId);
+
+    let moneyBack = 0;
+    if (pu.supplier_id) {
+      const owed = this.supplierOwed(pu.supplier_id);
+      if (owed < 0) {
+        moneyBack = -owed;
+        this.run(
+          'INSERT INTO supplier_payments (supplier_id, pay_date, amount, note) VALUES (?, ?, ?, ?)',
+          pu.supplier_id, today, -moneyBack, `Money back from supplier: ${rsText(moneyBack)} (stock entry changed)`,
+        );
+      }
+    }
+    return { total, moneyBack, owed: pu.supplier_id ? this.supplierOwed(pu.supplier_id) : 0 };
+  }
+
   // ---------- Customers ----------
+
+  // No duplicate customers: the phone number is required and no two customers may share
+  // it, and an ID card number (when typed) may belong to one customer only. Names may repeat.
+  // exceptId: the customer being edited.
+  customerKeys(phoneValue, idCardValue, exceptId = 0) {
+    const phone = text(phoneValue, 'Phone number');
+    const key = phoneKey(phone);
+    if (!/^\d{7,15}$/.test(key)) fail('Phone number: type only numbers, for example 0300-1234567');
+    const idCard = text(idCardValue, 'ID card', { required: false });
+    const cardKey = idCard ? idCard.replace(/\D/g, '') : '';
+    for (const c of this.all('SELECT id, name, phone, id_card FROM customers WHERE id != ?', exceptId)) {
+      if (phoneKey(c.phone) === key) fail(`Customer "${c.name}" already has the phone number ${c.phone}. Open that customer instead.`);
+      if (cardKey && c.id_card && c.id_card.replace(/\D/g, '') === cardKey) {
+        fail(`Customer "${c.name}" already has the ID card number ${c.id_card}. Open that customer instead.`);
+      }
+    }
+    return { phone, idCard };
+  }
 
   addCustomer(input) {
     const name = text(input.name, 'Customer name');
+    const { phone, idCard } = this.customerKeys(input.phone, input.idCard);
     return Number(this.run(
       `INSERT INTO customers (name, phone, id_card, address, guarantor_name, guarantor_phone)
        VALUES (?, ?, ?, ?, ?, ?)`,
       name,
-      text(input.phone, 'Phone', { required: false }),
-      text(input.idCard, 'ID card', { required: false }),
+      phone,
+      idCard,
       text(input.address, 'Address', { required: false }),
       text(input.guarantorName, 'Guarantor name', { required: false }),
       text(input.guarantorPhone, 'Guarantor phone', { required: false }),
@@ -456,12 +736,17 @@ export class Store {
     if (!cur) fail('Customer not found');
     const pick = (key, col, label, required = false) =>
       input[key] !== undefined ? text(input[key], label, { required }) : cur[col];
+    const keys = this.customerKeys(
+      input.phone !== undefined ? input.phone : cur.phone,
+      input.idCard !== undefined ? input.idCard : cur.id_card,
+      id,
+    );
     this.run(
       `UPDATE customers SET name = ?, phone = ?, id_card = ?, address = ?, guarantor_name = ?, guarantor_phone = ?
        WHERE id = ?`,
       pick('name', 'name', 'Customer name', true),
-      pick('phone', 'phone', 'Phone'),
-      pick('idCard', 'id_card', 'ID card'),
+      keys.phone,
+      keys.idCard,
       pick('address', 'address', 'Address'),
       pick('guarantorName', 'guarantor_name', 'Guarantor name'),
       pick('guarantorPhone', 'guarantor_phone', 'Guarantor phone'),
@@ -597,7 +882,7 @@ export class Store {
   // Rebuilds the schedule object the engine expects from stored rows and sale totals.
   planOf(saleId) {
     const sale = this.one(
-      'SELECT principal, total_to_pay, months FROM sales WHERE id = ?',
+      'SELECT principal, total_to_pay, months, charged_months FROM sales WHERE id = ?',
       saleId,
     );
     if (!sale) fail('Sale not found');
@@ -610,6 +895,7 @@ export class Store {
       principal: sale.principal,
       totalToPay: sale.total_to_pay,
       months: sale.months,
+      chargedMonths: sale.charged_months ?? sale.months,
     };
   }
 
@@ -648,9 +934,13 @@ export class Store {
       saleId,
     );
     const applied = this.appliedMoney(saleId);
-    const balance = s.sale_type === 'installment' ? s.total_to_pay - applied : 0;
+    const returned = Boolean(s.returned_on);
+    const balance = s.sale_type === 'installment' && !returned ? s.total_to_pay - applied : 0;
     const open = s.sale_type === 'installment' && balance > 0;
     const plan = this.planOf(saleId);
+    const moneyPaid = Number(this.one(
+      'SELECT COALESCE(SUM(amount), 0) AS v FROM receipts WHERE sale_id = ?', saleId,
+    ).v);
     return {
       id: s.id,
       saleDate: s.sale_date,
@@ -664,14 +954,23 @@ export class Store {
       interest: s.interest,
       totalToPay: s.total_to_pay,
       months: s.months,
+      // Months the 4% is charged for (less than months when free months were given as a favour).
+      chargedMonths: s.charged_months ?? s.months,
+      lowestMonths: s.sale_type === 'installment' && s.months ? lowestMonths(plan) : null,
       ratePercent: RATE_PERCENT,
       note: s.note,
       receipts,
       installments,
       paidSoFar: applied,
       balance,
-      status: open ? 'open' : 'closed',
+      status: returned ? 'returned' : open ? 'open' : 'closed',
+      returnedOn: s.returned_on,
+      // All money the customer has paid for this sale (advance + installments, minus refunds).
+      // This is what is paid back if the item is returned.
+      moneyPaid,
+      canReturn: !returned,
       next: open ? currentInstallment(plan.rows) : null,
+      lateNow: open ? dueByDate(plan.rows, localToday()) : { months: 0, amount: 0 },
       payoff: open ? payoffFigures(plan, applied) : null,
       canExtend: open,
     };
@@ -685,11 +984,13 @@ export class Store {
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale. There is nothing to pay later');
       const applied = this.appliedMoney(saleId);
       if (sale.total_to_pay - applied <= 0) fail('This sale is already fully paid');
 
-      const { rows, refund } = applyPayment(this.planOf(saleId), amount);
+      const plan = this.planOf(saleId);
+      const { rows, refund } = applyPayment(plan, amount);
       this.saveRows(saleId, rows);
       const now = new Date().toISOString();
       this.run(
@@ -702,7 +1003,82 @@ export class Store {
           saleId, 'refund', -refund, date, 'Extra money paid back to customer', now,
         );
       }
-      return { refund };
+
+      // Finished before the last month? Then 4% is charged only for the months used.
+      const early = earlyFinishFigures(plan, rows, applied + amount - refund);
+      if (!early) return { refund, earlyFinish: null };
+      this.run(
+        'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        saleId, 'refund', -early.refund, date,
+        `Finished early in ${early.monthsUsed} month(s): 4% refunded for unused months`, now,
+      );
+      this.run(
+        'UPDATE sales SET total_to_pay = ?, interest = ? WHERE id = ?',
+        early.entitledTotal, early.entitledTotal - sale.principal, saleId,
+      );
+      this.run(
+        'INSERT INTO profit_entries (sale_id, entry_date, amount, reason) VALUES (?, ?, ?, ?)',
+        saleId, date, early.entitledTotal - sale.total_to_pay, 'early finish adjustment',
+      );
+      this.run(
+        'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+        saleId, date, 'early_finish',
+        `Finished in ${early.monthsUsed} month(s). Entitled total ${early.entitledTotal}. Refunded ${early.refund}`,
+        now,
+      );
+      return { refund: refund + early.refund, earlyFinish: early };
+    });
+  }
+
+  // Customer returns the item(s). Rule: the shop pays back ALL money the customer
+  // has paid for this sale (advance, installments, cash price). The items go back
+  // into stock, anything still owed is cancelled, and the profit of the sale is removed.
+  returnSale(saleId, input) {
+    const date = isoDate(input.date, 'Date');
+    const note = text(input.note, 'Reason', { required: false });
+    return this.tx(() => {
+      const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
+      if (!sale) fail('Sale not found');
+      if (sale.returned_on) fail('This sale was already returned');
+
+      const paid = Number(this.one(
+        'SELECT COALESCE(SUM(amount), 0) AS v FROM receipts WHERE sale_id = ?', saleId,
+      ).v);
+      const now = new Date().toISOString();
+      if (paid > 0) {
+        this.run(
+          'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          saleId, 'refund', -paid, date, `Item returned: all money paid back${note ? ` (${note})` : ''}`, now,
+        );
+      }
+
+      const items = this.all('SELECT variant_id, qty FROM sale_items WHERE sale_id = ?', saleId);
+      for (const it of items) {
+        this.run('UPDATE variants SET stock = stock + ? WHERE id = ?', it.qty, it.variant_id);
+        this.run(
+          'INSERT INTO stock_moves (variant_id, qty, reason, ref, move_date) VALUES (?, ?, ?, ?, ?)',
+          it.variant_id, it.qty, 'return', `sale ${saleId}`, date,
+        );
+      }
+
+      // Nothing more is owed: close every open month as it stands.
+      if (sale.sale_type === 'installment') this.saveRows(saleId, closeAllRows(this.planOf(saleId)));
+
+      const profitSoFar = Number(this.one(
+        'SELECT COALESCE(SUM(amount), 0) AS v FROM profit_entries WHERE sale_id = ?', saleId,
+      ).v);
+      if (profitSoFar !== 0) {
+        this.run(
+          'INSERT INTO profit_entries (sale_id, entry_date, amount, reason) VALUES (?, ?, ?, ?)',
+          saleId, date, -profitSoFar, 'item returned',
+        );
+      }
+      this.run('UPDATE sales SET returned_on = ? WHERE id = ?', date, saleId);
+      this.run(
+        'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+        saleId, date, 'return', `Returned. Paid back ${paid}. ${note || ''}`.trim(), now,
+      );
+      return { refunded: paid, itemsBack: items.reduce((a, i) => a + i.qty, 0) };
     });
   }
 
@@ -712,6 +1088,7 @@ export class Store {
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale');
       const applied = this.appliedMoney(saleId);
       if (sale.total_to_pay - applied <= 0) fail('This sale is already fully paid');
@@ -754,16 +1131,23 @@ export class Store {
     });
   }
 
-  // Admin extends the time. The whole agreement is recalculated from the original
-  // principal for the new number of months (simple 4% per month), then payments already
-  // made are subtracted. The change in total is recorded as profit on the extension date.
+  // Admin extends the time and chooses:
+  //  withCharge true  (default): 4% of the original principal for each extra month.
+  //  withCharge false (favour):  more months, same total, no extra charge.
+  // Payments already made are subtracted. Any change in total is recorded as profit
+  // on the extension date.
   extendSale(saleId, input) {
     const extraMonths = whole(input.extraMonths, 'Extra months', { min: 1 });
     if (extraMonths > MAX_EXTEND) fail(`You can add at most ${MAX_EXTEND} months at once`);
+    if (input.withCharge !== undefined && typeof input.withCharge !== 'boolean') {
+      fail('Choose: with 4% or no extra charge');
+    }
+    const withCharge = input.withCharge !== false;
     const date = isoDate(input.date, 'Date');
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale');
       if (sale.months + extraMonths > MAX_MONTHS) fail(`Total months cannot be more than ${MAX_MONTHS}`);
       const applied = this.appliedMoney(saleId);
@@ -774,14 +1158,15 @@ export class Store {
           extraMonths,
           startDate: sale.sale_date,
           appliedMoney: applied,
+          withCharge,
         });
       } catch (err) {
         fail(err.message);
       }
       this.saveRows(saleId, result.rows);
       this.run(
-        'UPDATE sales SET total_to_pay = ?, interest = ?, months = ? WHERE id = ?',
-        result.totalToPay, result.interest, result.months, saleId,
+        'UPDATE sales SET total_to_pay = ?, interest = ?, months = ?, charged_months = ? WHERE id = ?',
+        result.totalToPay, result.interest, result.months, result.chargedMonths, saleId,
       );
       if (result.change !== 0) {
         this.run(
@@ -792,7 +1177,53 @@ export class Store {
       this.run(
         'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
         saleId, date, 'extension',
-        `Extended from ${sale.months} to ${result.months} months. Total recalculated from ${sale.principal} principal: ${sale.total_to_pay} -> ${result.totalToPay}. Paid so far ${applied}`,
+        withCharge
+          ? `Extended from ${sale.months} to ${result.months} months with 4%. Total recalculated from ${sale.principal} principal: ${sale.total_to_pay} -> ${result.totalToPay}. Paid so far ${applied}`
+          : `Extended from ${sale.months} to ${result.months} months as a favour (no extra charge). Total stays ${result.totalToPay}. Paid so far ${applied}`,
+        new Date().toISOString(),
+      );
+      return {
+        months: result.months,
+        totalToPay: result.totalToPay,
+        change: result.change,
+        balance: result.totalToPay - applied,
+      };
+    });
+  }
+
+  // Customer wants to finish in fewer months: the total is recalculated with 4% for
+  // the new number of months only. Payments already made are subtracted.
+  // The lower total is recorded as a profit change on this date.
+  shortenSale(saleId, input) {
+    const fewerMonths = whole(input.fewerMonths, 'Fewer months', { min: 1 });
+    const date = isoDate(input.date, 'Date');
+    return this.tx(() => {
+      const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
+      if (!sale) fail('Sale not found');
+      if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
+      if (sale.sale_type !== 'installment') fail('This is a cash sale');
+      const applied = this.appliedMoney(saleId);
+      let result;
+      try {
+        result = shortenPlan({ plan: this.planOf(saleId), fewerMonths, appliedMoney: applied });
+      } catch (err) {
+        fail(err.message);
+      }
+      this.saveRows(saleId, result.rows);
+      this.run(
+        'UPDATE sales SET total_to_pay = ?, interest = ?, months = ?, charged_months = ? WHERE id = ?',
+        result.totalToPay, result.interest, result.months, result.chargedMonths, saleId,
+      );
+      if (result.change !== 0) {
+        this.run(
+          'INSERT INTO profit_entries (sale_id, entry_date, amount, reason) VALUES (?, ?, ?, ?)',
+          saleId, date, result.change, 'months reduced',
+        );
+      }
+      this.run(
+        'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
+        saleId, date, 'shorten',
+        `Months reduced from ${sale.months} to ${result.months}. Total recalculated from ${sale.principal} principal: ${sale.total_to_pay} -> ${result.totalToPay}. Paid so far ${applied}`,
         new Date().toISOString(),
       );
       return {
@@ -809,7 +1240,7 @@ export class Store {
     const f = from ? isoDate(from, 'From') : '0000-01-01';
     const t = to ? isoDate(to, 'To') : '9999-12-31';
     return this.all(
-      `SELECT s.id, s.sale_date, s.sale_type, s.total_to_pay, s.cash_total, c.name AS customer_name
+      `SELECT s.id, s.sale_date, s.sale_type, s.total_to_pay, s.cash_total, s.returned_on, c.name AS customer_name
        FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
        WHERE s.sale_date BETWEEN ? AND ?
        ORDER BY s.sale_date DESC, s.id DESC LIMIT 500`,
@@ -823,7 +1254,7 @@ export class Store {
     const open = this.all(
       `SELECT s.id AS saleId, s.total_to_pay, s.sale_date, c.name AS customerName, c.phone AS customerPhone
        FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
-       WHERE s.sale_type = 'installment'`,
+       WHERE s.sale_type = 'installment' AND s.returned_on IS NULL`,
     );
     const items = [];
     for (const s of open) {
@@ -832,6 +1263,7 @@ export class Store {
       if (balance <= 0) continue;
       const rows = this.planOf(s.saleId).rows;
       const next = currentInstallment(rows);
+      const late = dueByDate(rows, today);
       const last = rows[rows.length - 1];
       const periodEnded = last.dueDate < today && last.status === 'open';
       let status = 'upcoming';
@@ -845,7 +1277,10 @@ export class Store {
         balance,
         monthNo: next ? next.no : null,
         dueDate: next ? next.dueDate : last.dueDate,
-        amountDue: next ? next.amount : balance,
+        // Money that should be paid now: every open month due today or earlier.
+        // For a sale that is not late yet, it is just the next month.
+        amountDue: late.months > 0 ? late.amount : (next ? next.amount : balance),
+        lateMonths: late.months,
         status,
       });
     }
@@ -860,15 +1295,35 @@ export class Store {
 
   // ---------- Expenses ----------
 
+  readExpense(input) {
+    return [
+      isoDate(input.date, 'Date'),
+      text(input.title, 'What for'),
+      text(input.category, 'Category', { required: false }),
+      whole(input.amount, 'Amount', { min: 1 }),
+      text(input.note, 'Note', { required: false }),
+    ];
+  }
+
   addExpense(input) {
-    const date = isoDate(input.date, 'Date');
-    const title = text(input.title, 'Expense title');
-    const amount = whole(input.amount, 'Amount', { min: 1 });
     return Number(this.run(
       'INSERT INTO expenses (expense_date, title, category, amount, note) VALUES (?, ?, ?, ?, ?)',
-      date, title, text(input.category, 'Category', { required: false }), amount,
-      text(input.note, 'Note', { required: false }),
+      ...this.readExpense(input),
     ).lastInsertRowid);
+  }
+
+  updateExpense(id, input) {
+    if (!this.one('SELECT id FROM expenses WHERE id = ?', id)) fail('Expense not found');
+    this.run(
+      'UPDATE expenses SET expense_date = ?, title = ?, category = ?, amount = ?, note = ? WHERE id = ?',
+      ...this.readExpense(input), id,
+    );
+    return true;
+  }
+
+  deleteExpense(id) {
+    if (!this.run('DELETE FROM expenses WHERE id = ?', id).changes) fail('Expense not found');
+    return true;
   }
 
   listExpenses(from, to) {
@@ -902,10 +1357,11 @@ export class Store {
     const receivables = this.all(
       `SELECT s.total_to_pay - COALESCE((SELECT SUM(r.amount) FROM receipts r
           WHERE r.sale_id = s.id AND r.kind IN ${APPLIED_KINDS}), 0) AS balance
-       FROM sales s WHERE s.sale_type = 'installment'`,
+       FROM sales s WHERE s.sale_type = 'installment' AND s.returned_on IS NULL`,
     ).reduce((acc, r) => acc + Math.max(0, Number(r.balance)), 0);
     const stockAtCost = sum('SELECT COALESCE(SUM(stock * supplier_cost),0) AS v FROM variants');
     const stockAtPrice = sum('SELECT COALESCE(SUM(stock * cash_price),0) AS v FROM variants');
+    const stockUnits = sum('SELECT COALESCE(SUM(stock),0) AS v FROM variants WHERE stock > 0');
     const supplierOwed = this.listSuppliers().reduce((acc, s) => acc + s.owed, 0);
 
     return {
@@ -927,6 +1383,7 @@ export class Store {
       receivables,
       stockAtCost,
       stockAtPrice,
+      stockUnits,
       supplierOwed,
     };
   }

@@ -82,7 +82,13 @@ export function createPlan({ cashPrice, advance = 0, months, startDate }) {
     paid: 0,
     status: 'open',
   }));
-  return { principal, interest, totalToPay, months, rows };
+  return { principal, interest, totalToPay, months, chargedMonths: months, rows };
+}
+
+// Months the 4% is charged for. Normally the same as the plan's months, but
+// months given as a favour (no extra charge) are not counted.
+function chargedOf(plan) {
+  return plan.chargedMonths ?? plan.months;
 }
 
 // Adds `delta` to the due of every open row from index `fromIndex` onward.
@@ -178,13 +184,36 @@ export function balanceOf(totalToPay, appliedMoney) {
 // Entitled total = principal plus 4% of the original principal for those months only.
 // amountDue > 0: the customer pays this. amountDue < 0: the shop refunds this.
 export function payoffFigures(plan, appliedMoney) {
-  const monthsUsed = plan.rows.filter((r) => r.status === 'closed').length;
-  const entitledTotal = totalFor(plan.principal, monthsUsed);
+  // A month counts as used only if money was paid into it. Months that were
+  // emptied by bigger payments (closed with nothing paid) are not used.
+  const monthsUsed = monthsPaidInto(plan.rows);
+  // Never charge 4% for more months than were agreed with a charge (favour months are free).
+  const entitledTotal = totalFor(plan.principal, Math.min(monthsUsed, chargedOf(plan)));
   return {
     monthsUsed,
     entitledTotal,
     amountDue: entitledTotal - appliedMoney,
   };
+}
+
+// Number of months that received money.
+export function monthsPaidInto(rows) {
+  return rows.filter((r) => r.status === 'closed' && r.paid > 0).length;
+}
+
+// Called after a normal payment. If that payment finished the whole account
+// before the planned last month (some months were never used), the customer
+// pays 4% only for the months used, and the extra is given back.
+// appliedAfter: all money paid toward the installments, after this payment.
+// Returns null when the account is not finished early.
+export function earlyFinishFigures(plan, rows, appliedAfter) {
+  if (rows.some((r) => r.status === 'open')) return null;
+  const monthsUsed = monthsPaidInto(rows);
+  if (monthsUsed >= rows.length) return null;
+  const entitledTotal = totalFor(plan.principal, Math.min(monthsUsed, chargedOf(plan)));
+  const refund = appliedAfter - entitledTotal;
+  if (refund <= 0) return null;
+  return { monthsUsed, entitledTotal, refund };
 }
 
 // Marks all remaining months as closed after an early payoff.
@@ -195,11 +224,14 @@ export function closeAllRows(plan) {
   });
 }
 
-// Extends the agreement by extra months and recalculates the whole total.
-// The new total is built from the ORIGINAL principal for the NEW number of months.
+// Extends the agreement by extra months. The admin chooses:
+//  withCharge = true:  4% of the ORIGINAL principal is added for each extra month
+//                      (total = principal + 4% x charged months).
+//  withCharge = false: a favour. The total stays the same; what is left is just
+//                      spread over more months.
 // Payments already made are subtracted, and the rest is spread over the open months.
 // Returns the new rows, the new total, the new months, and the change in total.
-export function extendPlan({ plan, extraMonths, startDate, appliedMoney }) {
+export function extendPlan({ plan, extraMonths, startDate, appliedMoney, withCharge = true }) {
   if (!Number.isInteger(extraMonths) || extraMonths < 1 || extraMonths > MAX_EXTEND) {
     throw new Error(`Extra months must be between 1 and ${MAX_EXTEND}`);
   }
@@ -209,7 +241,8 @@ export function extendPlan({ plan, extraMonths, startDate, appliedMoney }) {
 
   const oldMonths = plan.months;
   const newMonths = oldMonths + extraMonths;
-  const newTotal = totalFor(plan.principal, newMonths);
+  const chargedMonths = chargedOf(plan) + (withCharge ? extraMonths : 0);
+  const newTotal = withCharge ? totalFor(plan.principal, chargedMonths) : plan.totalToPay;
   const balance = newTotal - appliedMoney;
 
   const rows = plan.rows.map((r) => ({ ...r }));
@@ -232,9 +265,59 @@ export function extendPlan({ plan, extraMonths, startDate, appliedMoney }) {
     rows,
     totalToPay: newTotal,
     months: newMonths,
+    chargedMonths,
     interest: newTotal - plan.principal,
     change: newTotal - plan.totalToPay,
   };
+}
+
+// Customer wants to finish in fewer months. The 4% is charged only for the new,
+// shorter time: total = principal + 4% x new months (months given as a favour are
+// removed first). Payments already made are subtracted and the rest is spread over
+// the open months that are kept. Months already paid can never be removed.
+export function shortenPlan({ plan, fewerMonths, appliedMoney }) {
+  if (!Number.isInteger(fewerMonths) || fewerMonths < 1) {
+    throw new Error('Fewer months must be 1 or more');
+  }
+  if (plan.totalToPay - appliedMoney <= 0) {
+    throw new Error('Nothing is left to pay, so the months cannot be changed');
+  }
+  const newMonths = plan.months - fewerMonths;
+  const keep = plan.rows.filter((r) => r.no <= newMonths);
+  const removed = plan.rows.filter((r) => r.no > newMonths);
+  const lowest = lowestMonths(plan);
+  if (newMonths < lowest || removed.some((r) => r.paid > 0) || !keep.some((r) => r.status === 'open')) {
+    throw new Error(`The plan cannot be shorter than ${lowest} month(s): those months are already paid or being paid`);
+  }
+  const chargedMonths = Math.min(chargedOf(plan), newMonths);
+  const newTotal = totalFor(plan.principal, chargedMonths);
+  const balance = newTotal - appliedMoney;
+  if (balance <= 0) {
+    throw new Error('The customer has already paid the total for that many months. Use "Pay everything now" instead');
+  }
+  const rows = keep.map((r) => ({ ...r }));
+  const openIndexes = rows.map((r, i) => i).filter((i) => rows[i].status === 'open');
+  // Money already paid into an open month stays there; the balance is shared on top.
+  const shares = splitEvenly(balance, openIndexes.length);
+  openIndexes.forEach((i, k) => {
+    rows[i].due = rows[i].paid + shares[k];
+  });
+  return {
+    rows,
+    totalToPay: newTotal,
+    months: newMonths,
+    chargedMonths,
+    interest: newTotal - plan.principal,
+    change: newTotal - plan.totalToPay,
+    lowest,
+  };
+}
+
+// Lowest number of months a plan can be cut to: every month that is paid (or closed),
+// plus one open month to hold what is still owed.
+export function lowestMonths(plan) {
+  const lastUsed = plan.rows.reduce((a, r) => (r.paid > 0 || r.status === 'closed' ? Math.max(a, r.no) : a), 0);
+  return Math.max(1, lastUsed + (plan.rows.some((r) => r.no > lastUsed && r.status === 'open') ? 1 : 0));
 }
 
 // The month the customer must pay next: its number, due date and amount still owed.
@@ -242,4 +325,11 @@ export function currentInstallment(rows) {
   const row = rows.find((r) => r.status === 'open');
   if (!row) return null;
   return { no: row.no, dueDate: row.dueDate, amount: row.due - row.paid };
+}
+
+// Everything that should have been paid by `today` and is not paid yet:
+// all open months whose due date is today or earlier.
+export function dueByDate(rows, today) {
+  const late = rows.filter((r) => r.status === 'open' && r.dueDate <= today);
+  return { months: late.length, amount: late.reduce((a, r) => a + (r.due - r.paid), 0) };
 }

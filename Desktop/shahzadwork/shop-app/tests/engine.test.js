@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addMonths, totalFor, splitEvenly, createPlan, applyPayment, payoffFigures,
-  closeAllRows, extendPlan, currentInstallment,
+  closeAllRows, extendPlan, currentInstallment, dueByDate, earlyFinishFigures,
 } from '../shared/engine.js';
 
 const P = 2000000; // principal 20,000.00 in minor units
@@ -166,6 +166,108 @@ test('currentInstallment returns the next open month', () => {
   assert.equal(currentInstallment(closeAllRows(plan)), null);
 });
 
+test('dueByDate adds up every unpaid month that is due by the given day', () => {
+  // 30,000 cash price, no advance, 3 months: 33,600 total, 11,200 a month.
+  const plan = createPlan({ cashPrice: 3000000, advance: 0, months: 3, startDate: '2026-10-01' });
+  assert.deepEqual(dueByDate(plan.rows, '2026-10-31'), { months: 0, amount: 0 });
+  assert.deepEqual(dueByDate(plan.rows, '2026-11-01'), { months: 1, amount: 1120000 });
+  assert.deepEqual(dueByDate(plan.rows, '2026-12-13'), { months: 2, amount: 2240000 });
+  // A short payment of 1,200 closes month 1; the 10,000 shortfall is spread
+  // over months 2 and 3 (16,200 each). On 13 Dec only month 2 is late.
+  const { rows } = applyPayment(plan, 120000);
+  assert.deepEqual(dueByDate(rows, '2026-12-13'), { months: 1, amount: 1620000 });
+});
+
+test('earlyFinishFigures: all paid in 4 of 6 months gives back the 4% of the 2 unused months', () => {
+  let plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  let applied = 0;
+  let early = null;
+  for (let i = 0; i < 4; i++) {
+    const { rows, refund } = applyPayment(plan, 620000);
+    applied += 620000 - refund;
+    early = earlyFinishFigures(plan, rows, applied);
+    plan = { ...plan, rows };
+    if (i < 3) assert.equal(early, null, `not finished after payment ${i + 1}`);
+  }
+  assert.deepEqual(early, { monthsUsed: 4, entitledTotal: 2320000, refund: 160000 });
+});
+
+test('earlyFinishFigures: paying the normal 6 months gives nothing back', () => {
+  let plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  let applied = 0;
+  for (const r of [...plan.rows]) {
+    const res = applyPayment(plan, r.due);
+    applied += r.due;
+    assert.equal(earlyFinishFigures(plan, res.rows, applied), null);
+    plan = { ...plan, rows: res.rows };
+  }
+});
+
+test('give more time as a favour: same total, spread over more months, no extra charge', () => {
+  // 30,000 price, 10,000 advance, 6 months: 24,800. Customer paid 2 months (8,266.66).
+  let plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  let applied = 0;
+  for (let i = 0; i < 2; i++) {
+    const due = plan.rows[i].due;
+    plan = { ...plan, rows: applyPayment(plan, due).rows };
+    applied += due;
+  }
+  const res = extendPlan({ plan, extraMonths: 2, startDate: '2026-12-13', appliedMoney: applied, withCharge: false });
+  assert.equal(res.months, 8);
+  assert.equal(res.chargedMonths, 6);
+  assert.equal(res.totalToPay, 2480000, 'total unchanged');
+  assert.equal(res.change, 0);
+  const open = res.rows.filter((r) => r.status === 'open');
+  assert.equal(open.length, 6);
+  assert.equal(open.reduce((a, r) => a + r.due - r.paid, 0), 2480000 - applied);
+  assert.equal(res.rows.at(-1).dueDate, '2027-08-13');
+});
+
+test('give more time with 4%: each extra month adds 4% of the remaining amount', () => {
+  const plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  const res = extendPlan({ plan, extraMonths: 2, startDate: '2026-12-13', appliedMoney: 0, withCharge: true });
+  assert.equal(res.chargedMonths, 8);
+  assert.equal(res.totalToPay, 2640000);
+  assert.equal(res.change, 160000);
+});
+
+test('favour, then 4%: only the months with charge are counted', () => {
+  let plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  let res = extendPlan({ plan, extraMonths: 2, startDate: '2026-12-13', appliedMoney: 0, withCharge: false });
+  plan = { ...plan, rows: res.rows, totalToPay: res.totalToPay, months: res.months, chargedMonths: res.chargedMonths };
+  res = extendPlan({ plan, extraMonths: 1, startDate: '2026-12-13', appliedMoney: 0, withCharge: true });
+  assert.equal(res.months, 9);
+  assert.equal(res.chargedMonths, 7);
+  assert.equal(res.totalToPay, 2000000 + 560000); // 20,000 + 4% x 7
+});
+
+test('early payoff after a favour never charges 4% for the free months', () => {
+  // 6 months charged, 2 free months added. Customer pays 7 months then closes.
+  let plan = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  const res = extendPlan({ plan, extraMonths: 2, startDate: '2026-12-13', appliedMoney: 0, withCharge: false });
+  plan = { ...plan, rows: res.rows, totalToPay: res.totalToPay, months: res.months, chargedMonths: res.chargedMonths };
+  let applied = 0;
+  for (let i = 0; i < 7; i++) {
+    const due = plan.rows[i].due;
+    plan = { ...plan, rows: applyPayment(plan, due).rows };
+    applied += due;
+  }
+  const fig = payoffFigures(plan, applied);
+  assert.equal(fig.monthsUsed, 7);
+  assert.equal(fig.entitledTotal, 2480000, '4% for 6 months only, not 7');
+  // Paid 4 of 8 months after the favour: 4% for 4 months.
+  let plan2 = createPlan({ cashPrice: 3000000, advance: 1000000, months: 6, startDate: '2026-12-13' });
+  const r2 = extendPlan({ plan: plan2, extraMonths: 2, startDate: '2026-12-13', appliedMoney: 0, withCharge: false });
+  plan2 = { ...plan2, rows: r2.rows, totalToPay: r2.totalToPay, months: r2.months, chargedMonths: r2.chargedMonths };
+  let applied2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const due = plan2.rows[i].due;
+    plan2 = { ...plan2, rows: applyPayment(plan2, due).rows };
+    applied2 += due;
+  }
+  assert.equal(payoffFigures(plan2, applied2).entitledTotal, 2320000);
+});
+
 test('random payments and extensions keep balance = total - money received', () => {
   for (let run = 0; run < 300; run++) {
     const plan = createPlan({ cashPrice: 3000000, advance: 0, months: 1 + (run % 12), startDate: '2026-01-15' });
@@ -175,8 +277,13 @@ test('random payments and extensions keep balance = total - money received', () 
       const open = state.rows.filter((r) => r.status === 'open');
       if (open.length === 0) break;
       if (step === 4 && run % 2 === 0) {
-        const res = extendPlan({ plan: state, extraMonths: 1 + (run % 3), startDate: '2026-01-15', appliedMoney: applied });
-        state = { ...state, rows: res.rows, totalToPay: res.totalToPay, months: res.months };
+        const res = extendPlan({
+          plan: state, extraMonths: 1 + (run % 3), startDate: '2026-01-15', appliedMoney: applied,
+          withCharge: run % 4 === 0, // half with 4%, half as a favour
+        });
+        state = { ...state, rows: res.rows, totalToPay: res.totalToPay, months: res.months, chargedMonths: res.chargedMonths };
+        const left = state.rows.reduce((a, r) => a + (r.due - r.paid), 0);
+        assert.equal(left, state.totalToPay - applied, `after extension, run ${run}`);
         continue;
       }
       const amount = 1 + Math.floor(Math.random() * 600000);

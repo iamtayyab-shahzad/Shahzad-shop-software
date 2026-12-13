@@ -3,41 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Shop Manager - Settings</title>
-  <link rel="stylesheet" href="style.css">
+  <title>Shop Manager</title>
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <h1>Shop Manager</h1>
-    <nav><a href="/" class="active">Settings</a></nav>
+  <header class="topbar">
+    <a href="#/" class="brand">Shop Manager</a>
+    <nav id="nav">
+      <a href="#/" data-nav="home">Home</a>
+      <a href="#/sale/new" data-nav="sale">New Sale</a>
+      <a href="#/pay" data-nav="pay">Receive Payment</a>
+      <a href="#/due" data-nav="due">Due List</a>
+      <a href="#/sales" data-nav="sales">Sales</a>
+      <a href="#/customers" data-nav="customers">Customers</a>
+      <a href="#/products" data-nav="products">Products</a>
+      <a href="#/purchase" data-nav="purchase">Add Stock</a>
+      <a href="#/suppliers" data-nav="suppliers">Suppliers</a>
+      <a href="#/expenses" data-nav="expenses">Expenses</a>
+      <a href="#/reports" data-nav="reports">Reports</a>
+      <a href="#/settings" data-nav="settings">Settings</a>
+    </nav>
   </header>
-
-  <main>
-    <section class="card" id="license-card">
-      <h2>License</h2>
-      <p id="license-text">Checking...</p>
-    </section>
-
-    <section class="card">
-      <h2>Backup</h2>
-      <p>Every backup is saved on this computer. If you choose a folder below, a copy is also saved there, for example inside Google Drive.</p>
-
-      <div id="backup-status" class="status">Checking...</div>
-
-      <label for="folder">Backup folder</label>
-      <div class="row">
-        <input id="folder" type="text" placeholder="G:\My Drive\ShopBackups">
-        <button id="save-folder" type="button">Save folder</button>
-      </div>
-      <p id="folder-message" class="message" role="status"></p>
-
-      <div class="row">
-        <button id="test-backup" type="button" class="secondary">Make a backup now</button>
-      </div>
-      <p id="backup-message" class="message" role="status"></p>
-    </section>
-  </main>
-
-  <script src="app.js"></script>
+  <div id="license-banner" class="banner" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <main id="app"><p class="muted">Loading...</p></main>
+  <script type="module" src="/js/main.js"></script>
 </body>
 </html>

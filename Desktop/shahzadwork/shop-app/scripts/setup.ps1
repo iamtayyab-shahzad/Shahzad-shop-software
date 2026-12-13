@@ -54,7 +54,9 @@ if ($BackupFolder) {
     foreach ($p in $existing.PSObject.Properties) { $settings[$p.Name] = $p.Value }
   }
   $settings['backupFolder'] = $BackupFolder
-  $settings | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding UTF8
+  # Write UTF-8 WITHOUT a byte-order mark, so the Node.js program can read it.
+  $json = $settings | ConvertTo-Json
+  [System.IO.File]::WriteAllText($settingsFile, $json, (New-Object System.Text.UTF8Encoding $false))
   Write-Host "Backup folder saved: $BackupFolder" -ForegroundColor Green
 }
 

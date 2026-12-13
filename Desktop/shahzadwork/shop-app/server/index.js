@@ -25,6 +25,12 @@ const BACKUP_KEEP = 60;
 const ALWAYS_ALLOWED_WRITES = new Set(['/api/license', '/api/backup', '/api/backup/test', '/api/settings/backup']);
 const SECOND_COPY_KEEP = 30;
 
+// A From date later than the To date would find nothing, so put them in order.
+export function dateRange(from, to) {
+  if (from && to && from > to) return { from: to, to: from };
+  return { from, to };
+}
+
 export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 0, host = '127.0.0.1' }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbFile = path.join(dataDir, 'shop.db');
@@ -56,7 +62,17 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
 
   // Second copy: a folder the owner chooses, e.g. inside Google Drive for desktop.
   const settingsFile = path.join(dataDir, 'settings.json');
-  const readSettings = () => (fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {});
+  // Windows PowerShell can save a UTF-8 byte-order mark (BOM) at the start of the file.
+  // JSON.parse rejects it, so remove it first. A damaged file must not stop the program from starting.
+  const readSettings = () => {
+    if (!fs.existsSync(settingsFile)) return {};
+    try {
+      return JSON.parse(fs.readFileSync(settingsFile, 'utf8').replace(/^﻿/, ''));
+    } catch {
+      console.warn(`Warning: ${settingsFile} could not be read. Backup folder settings are ignored until it is fixed or saved again.`);
+      return {};
+    }
+  };
   const writeSettings = (s) => fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2));
 
   // Returns null when the folder can be used, otherwise a plain-English reason.
@@ -195,8 +211,7 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       });
     }
     if (url.pathname === '/api/reports' && method === 'GET') {
-      const from = q.get('from') || today;
-      const to = q.get('to') || today;
+      const { from, to } = dateRange(q.get('from') || today, q.get('to') || today);
       return send(200, {
         summary: store.report(from, to),
         sales: store.salesInRange(from, to),
@@ -221,8 +236,37 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       store.renameCategory(id(2), body);
       return send(200, { ok: true });
     }
+    if (parts[1] === 'categories' && parts.length === 3 && method === 'DELETE') {
+      store.deleteCategory(id(2));
+      return send(200, { ok: true });
+    }
     if (url.pathname === '/api/products' && method === 'POST') {
       return send(200, { id: store.addProduct(body) });
+    }
+    if (parts[1] === 'products' && parts[3] === 'purchases' && parts.length === 4 && method === 'GET') {
+      return send(200, { purchases: store.productPurchases(id(2)) });
+    }
+    // Product picture: GET shows it, PUT { data: "<base64>" } saves it, DELETE removes it.
+    if (parts[1] === 'products' && parts[3] === 'image' && parts.length === 4) {
+      if (method === 'GET') {
+        const img = store.productImage(id(2));
+        if (!img) return send(404, { error: 'No picture' });
+        res.writeHead(200, { 'Content-Type': img.mime, 'Cache-Control': 'private, max-age=31536000' });
+        return res.end(img.data);
+      }
+      if (method === 'PUT') {
+        const b64 = typeof body.data === 'string' ? body.data.replace(/^data:[^,]*,/, '') : '';
+        store.setProductImage(id(2), Buffer.from(b64, 'base64'));
+        return send(200, { ok: true });
+      }
+      if (method === 'DELETE') {
+        store.removeProductImage(id(2));
+        return send(200, { ok: true });
+      }
+    }
+    if (parts[1] === 'products' && parts.length === 3 && method === 'DELETE') {
+      store.deleteProduct(id(2));
+      return send(200, { ok: true });
     }
     if (parts[1] === 'products' && parts.length === 3 && method === 'PUT') {
       store.updateProduct(id(2), body);
@@ -233,10 +277,6 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     }
     if (parts[1] === 'variants' && parts.length === 3 && method === 'PUT') {
       store.updateVariant(id(2), body);
-      return send(200, { ok: true });
-    }
-    if (parts[1] === 'variants' && parts[3] === 'stock' && method === 'POST') {
-      store.adjustStock(id(2), body);
       return send(200, { ok: true });
     }
 
@@ -254,11 +294,22 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       store.updateSupplier(id(2), body);
       return send(200, { ok: true });
     }
+    if (parts[1] === 'suppliers' && parts.length === 3 && method === 'DELETE') {
+      store.deleteSupplier(id(2));
+      return send(200, { ok: true });
+    }
     if (parts[1] === 'suppliers' && parts[3] === 'pay' && method === 'POST') {
       return send(200, { id: store.paySupplier(id(2), body) });
     }
     if (url.pathname === '/api/purchases' && method === 'POST') {
       return send(200, { id: store.addPurchase(body) });
+    }
+    // One line of a stock entry: PUT { qty, unitCost, date } fixes it, DELETE removes it.
+    if (parts[1] === 'purchase-items' && parts.length === 3 && method === 'PUT') {
+      return send(200, store.updatePurchaseItem(id(2), body, todayFn()));
+    }
+    if (parts[1] === 'purchase-items' && parts.length === 3 && method === 'DELETE') {
+      return send(200, store.deletePurchaseItem(id(2), todayFn()));
     }
 
     // ---- Customers ----
@@ -278,7 +329,8 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
 
     // ---- Sales ----
     if (url.pathname === '/api/sales' && method === 'GET') {
-      return send(200, { sales: store.listSales({ from: q.get('from') || undefined, to: q.get('to') || undefined }) });
+      const { from, to } = dateRange(q.get('from') || undefined, q.get('to') || undefined);
+      return send(200, { sales: store.listSales({ from, to }) });
     }
     if (url.pathname === '/api/sales' && method === 'POST') {
       return send(200, { id: store.addSale(body) });
@@ -292,16 +344,31 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     if (parts[1] === 'sales' && parts[3] === 'payoff' && method === 'POST') {
       return send(200, store.earlyPayoff(id(2), body));
     }
+    if (parts[1] === 'sales' && parts[3] === 'shorten' && method === 'POST') {
+      return send(200, store.shortenSale(id(2), body));
+    }
     if (parts[1] === 'sales' && parts[3] === 'extend' && method === 'POST') {
       return send(200, store.extendSale(id(2), body));
+    }
+    if (parts[1] === 'sales' && parts[3] === 'return' && method === 'POST') {
+      return send(200, store.returnSale(id(2), body));
     }
 
     // ---- Expenses ----
     if (url.pathname === '/api/expenses' && method === 'GET') {
-      return send(200, { expenses: store.listExpenses(q.get('from') || today, q.get('to') || today) });
+      const { from, to } = dateRange(q.get('from') || today, q.get('to') || today);
+      return send(200, { expenses: store.listExpenses(from, to) });
     }
     if (url.pathname === '/api/expenses' && method === 'POST') {
       return send(200, { id: store.addExpense(body) });
+    }
+    if (parts[1] === 'expenses' && parts.length === 3 && method === 'PUT') {
+      store.updateExpense(id(2), body);
+      return send(200, { ok: true });
+    }
+    if (parts[1] === 'expenses' && parts.length === 3 && method === 'DELETE') {
+      store.deleteExpense(id(2));
+      return send(200, { ok: true });
     }
 
     return send(404, { error: 'Not found' });
