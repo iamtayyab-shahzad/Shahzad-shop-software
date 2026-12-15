@@ -29,7 +29,7 @@ async function call(method, route, body) {
 }
 
 before(async () => {
-  app = createApp({ dataDir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
+  app = createApp({ machineCode: () => 'TEST-PC', dataDir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
   base = `http://127.0.0.1:${await app.listen()}`;
 });
 
@@ -113,7 +113,7 @@ test('the app page is served with every screen script and the style', async () =
 test('a settings file saved by Windows PowerShell (with a BOM) is read and the program still starts', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-bom-'));
   fs.writeFileSync(path.join(dir, 'settings.json'), '﻿' + JSON.stringify({ backupFolder: driveDir }));
-  const app2 = createApp({ dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
+  const app2 = createApp({ machineCode: () => 'TEST-PC', dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
   const port = await app2.listen();
   try {
     const r = await fetch(`http://127.0.0.1:${port}/api/settings/backup`);
@@ -129,7 +129,7 @@ test('a settings file saved by Windows PowerShell (with a BOM) is read and the p
 test('a damaged settings file does not stop the program from starting', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-broken-'));
   fs.writeFileSync(path.join(dir, 'settings.json'), '{ this is not json');
-  const app2 = createApp({ dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
+  const app2 = createApp({ machineCode: () => 'TEST-PC', dataDir: dir, publicKeyPem: publicPem, todayFn: () => '2026-12-12', port: 0 });
   const port = await app2.listen();
   try {
     const r = await fetch(`http://127.0.0.1:${port}/api/settings/backup`);

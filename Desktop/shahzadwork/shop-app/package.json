@@ -9,8 +9,9 @@
   },
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test tests/engine.test.js tests/money.test.js tests/license.test.js tests/api.test.js tests/backup.test.js",
+    "test": "node --test tests/engine.test.js tests/money.test.js tests/license.test.js tests/api.test.js tests/backup.test.js tests/autobackup.test.js",
     "license:keygen": "node tools/license-generator/keygen.js",
-    "license:make": "node tools/license-generator/generate.js"
+    "license:make": "node tools/license-generator/generate.js",
+    "build:exe": "node tools/build/build.js"
   }
 }

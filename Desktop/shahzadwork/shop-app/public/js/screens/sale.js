@@ -1,15 +1,42 @@
 // One sale: what was sold, the month-by-month plan, payments received, and the
 // three things you can do: receive a payment, close early (pay off), or give more time.
-import { totalFor, RATE_PERCENT, MAX_EXTEND } from '/shared/engine.js';
+import { totalFor, planTotal, RATE_PERCENT, MAX_EXTEND } from '/shared/engine.js';
 import {
   get, post, html, $, rs, readMoney, moneyInput, readWhole, today, niceDate, act, toast, statusPill, RECEIPT_LABEL, ApiError,
   readDate, backLink,
 } from '../lib.js';
 
+// Profit of this sale: in full when it is complete, and the part already received.
+function profitRows(s) {
+  if (s.returnedOn) {
+    return html`<tr class="profit-row"><td>Profit<div class="muted small-text">item returned: money the shop kept</div></td>
+      <td class="r">${rs(s.profitTotal)}</td></tr>`;
+  }
+  const done = s.saleType === 'cash' || s.status === 'closed';
+  return html`<tr class="profit-row strong"><td>${done ? 'Total profit on this sale' : 'Total profit when fully paid'}</td>
+      <td class="r">${rs(s.profitTotal)}</td></tr>
+    <tr class="profit-row"><td>Profit earned so far<div class="muted small-text">from the money received till now</div></td>
+      <td class="r">${rs(s.profitEarned)}</td></tr>`;
+}
+
 export async function render(el, saleId) {
   const s = await get(`/api/sales/${saleId}`);
   const isInst = s.saleType === 'installment';
   const open = s.status === 'open';
+  // This sale's own commission % (chosen at the time of sale) and any change typed to the total.
+  const R = s.ratePercent ?? RATE_PERCENT;
+  const pl = { principal: s.principal, rateBp: Math.round(R * 100), adjustment: s.totalAdjust || 0 };
+  const commissionFor = (months) => totalFor(s.principal, months, pl.rateBp) - s.principal;
+  // " + Rs 10 changed by hand" (or minus), empty when the total was not changed.
+  const adjText = pl.adjustment ? ` ${pl.adjustment > 0 ? '+' : '-'} ${rs(Math.abs(pl.adjustment))} rounding` : '';
+  // Cash price changed by hand at sale time: items add up to a different amount.
+  const itemsTotal = s.items.reduce((a, i) => a + i.qty * i.unit_price, 0);
+  // Split an interest amount into the commission part and the hand-changed part (they always add up).
+  const splitInterest = (interest, months) => {
+    const c = Math.min(interest, Math.max(0, commissionFor(months)));
+    return { commission: c, changed: interest - c };
+  };
+  const shown = splitInterest(s.interest, s.chargedMonths);
 
   el.innerHTML = html`
     ${backLink('#/sales')}
@@ -32,18 +59,24 @@ export async function render(el, saleId) {
             <tr><td>Cash price</td><td class="r">${rs(s.cashTotal)}</td></tr>
             <tr><td>Advance</td><td class="r">${rs(s.advance)}</td></tr>
             <tr><td>Remaining amount</td><td class="r">${rs(s.principal)}</td></tr>
-            <tr><td>${RATE_PERCENT}% for ${open ? `${s.chargedMonths} month(s)` : 'months used'}${open && s.chargedMonths < s.months
-              ? ` (${s.months - s.chargedMonths} free month(s) given)` : ''}</td><td class="r">${rs(s.interest)}</td></tr>
+            <tr><td>${R}% for ${open ? `${s.chargedMonths} month(s)` : 'months used'}${open && s.chargedMonths < s.months
+              ? ` (${s.months - s.chargedMonths} free month(s) given)` : ''}</td><td class="r">${rs(shown.commission)}</td></tr>
+            ${shown.changed ? html`<tr><td>Rounding, to match the total typed at sale time</td><td class="r">${shown.changed > 0 ? '+ ' : '- '}${rs(Math.abs(shown.changed))}</td></tr>` : ''}
             <tr class="strong"><td>${s.returnedOn ? 'Total (before return)' : 'Total to pay'}</td><td class="r">${rs(s.totalToPay)}</td></tr>
             ${s.returnedOn ? '' : html`<tr><td>Paid so far (after advance)</td><td class="r">${rs(s.paidSoFar)}</td></tr>`}
             <tr class="strong"><td>Still to pay</td><td class="r big-num">${rs(Math.max(0, s.balance))}</td></tr>
-          </table>` : html`<table class="sum"><tr class="strong"><td>Paid</td><td class="r big-num">${rs(s.cashTotal)}</td></tr></table>`}
+            ${profitRows(s)}
+          </table>` : html`<table class="sum"><tr class="strong"><td>Paid</td><td class="r big-num">${rs(s.cashTotal)}</td></tr>
+            ${profitRows(s)}</table>`}
         </div>
       </div>
       <h3>Items</h3>
       <table class="table"><thead><tr><th>Item</th><th>Qty</th><th class="r">Price for one</th><th class="r">Amount</th></tr></thead>
         <tbody>${s.items.map((i) => html`<tr><td>${i.product_name} - ${i.variant_name}</td><td>${i.qty} ${i.unit}</td>
-          <td class="r">${rs(i.unit_price)}</td><td class="r">${rs(i.qty * i.unit_price)}</td></tr>`)}</tbody></table>
+          <td class="r">${rs(i.unit_price)}</td><td class="r">${rs(i.qty * i.unit_price)}</td></tr>`)}
+          ${itemsTotal !== s.cashTotal ? html`<tr><td colspan="3">Price changed by hand for this customer</td>
+            <td class="r">${s.cashTotal > itemsTotal ? '+ ' : '- '}${rs(Math.abs(s.cashTotal - itemsTotal))}</td></tr>
+            <tr class="strong"><td colspan="3">Price charged</td><td class="r">${rs(s.cashTotal)}</td></tr>` : ''}</tbody></table>
     </div>
 
     ${isInst && open ? html`
@@ -52,8 +85,8 @@ export async function render(el, saleId) {
       ${s.lateNow && s.lateNow.months > 0
         ? html`<p class="bad-text">Late: ${s.lateNow.months} month(s) not paid. To pay now: <strong>${rs(s.lateNow.amount)}</strong></p>`
         : s.next ? html`<p>This month (month ${s.next.no}, due ${niceDate(s.next.dueDate)}): <strong>${rs(s.next.amount)}</strong></p>` : ''}
-      <p class="muted">If the customer pays less, the rest is spread over all the remaining months.
-        If they pay more, the extra is taken off the remaining months.</p>
+      <p class="muted">If the customer pays less, the missing money is added to next month. If a month is not paid by its date, all of it moves to the next month.
+        If they pay more, the extra is taken off next month.</p>
       <div class="grid3">
         <label>Amount received<input type="text" id="pay-amount" inputmode="decimal" value="${s.next ? moneyInput(s.next.amount) : ''}"></label>
         <label>Date<input type="date" id="pay-date" value="${today()}"></label>
@@ -61,14 +94,48 @@ export async function render(el, saleId) {
       <button type="button" id="pay-btn" class="big">Save payment</button>
     </div>
 
-    <div class="grid2 no-print">
+` : ''}
+
+    <div class="${isInst ? 'grid2 side-tables' : ''}">
+    ${isInst ? html`<div class="card">
+      <h2>Month by month</h2>
+      <table class="table"><thead><tr><th>Month</th><th>Due date</th><th class="r">Amount</th><th class="r">Paid</th><th></th></tr></thead>
+        <tbody>${s.installments.map((r) => html`<tr class="${r.status === 'closed' ? 'done' : ''}">
+          <td>${r.no}</td><td>${niceDate(r.dueDate)}</td>
+          <td class="r">${rs(r.due + (r.moved || 0))}</td>
+          <td class="r">${rs(r.received ?? r.paid)}</td>
+          <td>${s.returnedOn && r.paid === 0 && !(r.moved > 0) ? html`<span class="pill muted">Cancelled (returned)</span>`
+            : r.moved > 0 ? html`<span class="pill bad">Not paid</span>`
+            : r.status === 'closed' && r.due === 0 && r.paid === 0 ? html`<span class="pill muted">Closed early</span>`
+            : r.status === 'closed' && r.paid > 0 && (r.received ?? r.paid) === 0 ? html`<span class="pill good">Covered by extra paid</span>`
+            : r.status === 'closed' ? html`<span class="pill good">Paid</span>`
+            : (r.dueDate < today() ? html`<span class="pill bad">Late</span>` : html`<span class="pill muted">Not paid yet</span>`)}</td></tr>`)}
+        </tbody></table>
+    </div>` : ''}
+
+    <div class="card">
+      <h2>Money received for this sale</h2>
+      ${s.receipts.length ? html`<table class="table"><thead><tr><th>Date</th><th>What</th><th>Note</th><th class="r">Amount</th></tr></thead>
+        <tbody>${s.receipts.map((r) => html`<tr><td>${niceDate(r.receipt_date)}</td><td>${RECEIPT_LABEL[r.kind] || r.kind}</td>
+          <td>${r.note || ''}</td><td class="r ${r.amount < 0 ? 'bad-text' : ''}">${rs(r.amount)}</td></tr>`)}</tbody></table>`
+        : html`<p class="muted">Nothing received yet.</p>`}
+    </div>
+    </div>
+
+    ${isInst && open ? html`
+    <div class="grid3 no-print action-cards">
       <div class="card">
         <h2>Pay everything now (close early)</h2>
-        <p>The customer pays ${RATE_PERCENT}% only for the months already paid
-          (${s.payoff.monthsUsed} month(s)).</p>
+        <p>The customer pays ${R}% for ${s.payoff.monthsUsed} month(s):
+          the months already paid or missed, plus this month.</p>
         <table class="sum">
           <tr><td>Remaining amount</td><td class="r">${rs(s.principal)}</td></tr>
-          <tr><td>${RATE_PERCENT}% x ${Math.min(s.payoff.monthsUsed, s.chargedMonths)} month(s)</td><td class="r">${rs(s.payoff.entitledTotal - s.principal)}</td></tr>
+          ${(() => {
+            const m = Math.min(s.payoff.monthsUsed, s.chargedMonths);
+            const sp = splitInterest(s.payoff.entitledTotal - s.principal, m);
+            return html`<tr><td>${R}% x ${m} month(s)</td><td class="r">${rs(sp.commission)}</td></tr>
+              ${sp.changed ? html`<tr><td>Rounding, to match the total typed at sale time</td><td class="r">${sp.changed > 0 ? '+ ' : '- '}${rs(Math.abs(sp.changed))}</td></tr>` : ''}`;
+          })()}
           <tr><td>Correct total</td><td class="r">${rs(s.payoff.entitledTotal)}</td></tr>
           <tr><td>Already paid</td><td class="r">${rs(s.paidSoFar)}</td></tr>
           <tr class="strong">${s.payoff.amountDue >= 0
@@ -84,7 +151,7 @@ export async function render(el, saleId) {
         <fieldset class="choice">
           <legend>Choose one</legend>
           <label class="inline"><input type="radio" name="ext-kind" value="charge" checked>
-            Add ${RATE_PERCENT}% for each extra month</label>
+            Add ${R}% for each extra month</label>
           <label class="inline"><input type="radio" name="ext-kind" value="favour">
             No extra charge (favour): same total, just more time</label>
         </fieldset>
@@ -94,7 +161,7 @@ export async function render(el, saleId) {
       </div>
       ${s.months > s.lowestMonths ? html`<div class="card">
         <h2>Fewer months</h2>
-        <p class="muted">The customer wants to finish sooner. ${RATE_PERCENT}% is charged only for the new number of months.
+        <p class="muted">The customer wants to finish sooner. ${R}% is charged only for the new number of months.
           Months already paid stay (lowest: ${s.lowestMonths} month(s)).</p>
         <label>Remove how many months? (1 to ${s.months - s.lowestMonths})<input type="number" id="cut-months" min="1" max="${s.months - s.lowestMonths}" value="1"></label>
         <div id="cut-preview"></div>
@@ -103,32 +170,14 @@ export async function render(el, saleId) {
       </div>` : ''}
     </div>` : ''}
 
-    ${isInst ? html`<div class="card">
-      <h2>Month by month</h2>
-      <table class="table"><thead><tr><th>Month</th><th>Due date</th><th class="r">Amount</th><th class="r">Paid</th><th></th></tr></thead>
-        <tbody>${s.installments.map((r) => html`<tr class="${r.status === 'closed' ? 'done' : ''}">
-          <td>${r.no}</td><td>${niceDate(r.dueDate)}</td><td class="r">${rs(r.due)}</td><td class="r">${rs(r.paid)}</td>
-          <td>${s.returnedOn && r.paid === 0 ? html`<span class="pill muted">Cancelled (returned)</span>`
-            : r.status === 'closed' && r.due === 0 && r.paid === 0 ? html`<span class="pill muted">Closed early</span>`
-            : r.status === 'closed' ? html`<span class="pill good">Paid</span>`
-            : (r.dueDate < today() ? html`<span class="pill bad">Late</span>` : html`<span class="pill muted">Not paid yet</span>`)}</td></tr>`)}
-        </tbody></table>
-    </div>` : ''}
-
-    <div class="card">
-      <h2>Money received for this sale</h2>
-      ${s.receipts.length ? html`<table class="table"><thead><tr><th>Date</th><th>What</th><th>Note</th><th class="r">Amount</th></tr></thead>
-        <tbody>${s.receipts.map((r) => html`<tr><td>${niceDate(r.receipt_date)}</td><td>${RECEIPT_LABEL[r.kind] || r.kind}</td>
-          <td>${r.note || ''}</td><td class="r ${r.amount < 0 ? 'bad-text' : ''}">${rs(r.amount)}</td></tr>`)}</tbody></table>`
-        : html`<p class="muted">Nothing received yet.</p>`}
-    </div>
-
     ${s.canReturn ? html`<div class="card no-print">
       <h2>Customer returns the item</h2>
-      <p>The shop gives back <strong>all money the customer has paid</strong> for this sale.
-        The item(s) go back into stock and nothing more is owed.</p>
-      <table class="sum"><tr class="strong"><td>Give back to customer (cash)</td>
-        <td class="r big-num">${rs(s.moneyPaid)}</td></tr></table>
+      <p>The item(s) go back into stock and nothing more is owed. The customer has paid
+        <strong>${rs(s.moneyPaid)}</strong> for this sale. You can give back all of it or less.</p>
+      <div class="grid3">
+        <label>Money to give back (up to ${rs(s.moneyPaid)})<input type="text" id="ret-amount" inputmode="decimal" value="${moneyInput(s.moneyPaid)}"></label>
+      </div>
+      <div id="ret-preview"></div>
       <div class="grid3">
         <label>Reason (optional)<input type="text" id="ret-note"></label>
         <label>Date<input type="date" id="ret-date" value="${today()}"></label>
@@ -139,11 +188,37 @@ export async function render(el, saleId) {
   const reload = () => render(el, saleId);
 
   if (s.canReturn) {
+    // Money to give back: checked while typing. What the shop keeps counts as profit.
+    const readRefund = () => {
+      const refund = readMoney($('#ret-amount').value, 'Money to give back');
+      if (refund < 0) throw new ApiError('Money to give back cannot be less than 0');
+      if (refund > s.moneyPaid) throw new ApiError(`Money to give back cannot be more than the customer paid (${rs(s.moneyPaid)})`);
+      return refund;
+    };
+    const showRefund = () => {
+      let refund;
+      try { refund = readRefund(); } catch (err) {
+        $('#ret-preview').innerHTML = html`<p class="bad-text">${err.message}</p>`.s;
+        $('#ret-btn').disabled = true;
+        return;
+      }
+      $('#ret-btn').disabled = false;
+      const kept = s.moneyPaid - refund;
+      $('#ret-preview').innerHTML = html`<table class="sum">
+        <tr class="strong"><td>Give back to customer (cash)</td><td class="r big-num">${rs(refund)}</td></tr>
+        <tr><td>Shop keeps${kept > 0 ? ' (counts as profit of this sale)' : ''}</td><td class="r ${kept > 0 ? 'good-text' : ''}">${rs(kept)}</td></tr>
+      </table>`.s;
+    };
+    $('#ret-amount').oninput = showRefund;
+    showRefund();
     $('#ret-btn').onclick = (e) => act(e.target, async () => {
-      if (!confirm(`Return this sale?\n\nGive back ${rs(s.moneyPaid)} cash to the customer.\n` +
-        'The item(s) go back into stock. This cannot be undone.')) return;
-      const r = await post(`/api/sales/${s.id}/return`, { date: readDate('#ret-date'), note: $('#ret-note').value });
-      alert(`Item returned. Give back ${rs(r.refunded)} to the customer.`);
+      const refund = readRefund();
+      const kept = s.moneyPaid - refund;
+      if (!confirm(`Return this sale?\n\nGive back ${rs(refund)} cash to the customer.` +
+        (kept > 0 ? `\nThe shop keeps ${rs(kept)} (counted as profit).` : '') +
+        '\nThe item(s) go back into stock. This cannot be undone.')) return;
+      const r = await post(`/api/sales/${s.id}/return`, { refund, date: readDate('#ret-date'), note: $('#ret-note').value });
+      alert(`Item returned. Give back ${rs(r.refunded)} to the customer.` + (r.kept > 0 ? `\nShop keeps ${rs(r.kept)}.` : ''));
       await reload();
     });
   }
@@ -160,7 +235,7 @@ export async function render(el, saleId) {
     if (r.earlyFinish) {
       const f = r.earlyFinish;
       alert(`Payment saved. The account is finished early, in ${f.monthsUsed} month(s).\n\n` +
-        `${RATE_PERCENT}% is charged only for ${f.monthsUsed} month(s).\n` +
+        `${R}% is charged only for ${f.monthsUsed} month(s).\n` +
         `Correct total: ${rs(f.entitledTotal)}\n\nGive back ${rs(r.refund)} to the customer.`);
     } else if (r.refund > 0) alert(`Payment saved.\n\nGive back ${rs(r.refund)} to the customer. It was more than needed.`);
     else toast('Payment saved');
@@ -187,13 +262,13 @@ export async function render(el, saleId) {
     const withCharge = document.querySelector('input[name="ext-kind"]:checked').value === 'charge';
     const newMonths = s.months + extra;
     const charged = s.chargedMonths + (withCharge ? extra : 0);
-    const newTotal = withCharge ? totalFor(s.principal, charged) : s.totalToPay;
+    const newTotal = withCharge ? planTotal(pl, charged) : s.totalToPay;
     const left = newTotal - s.paidSoFar;
     const openMonths = s.installments.filter((r) => r.status === 'open').length + extra;
     box.innerHTML = html`<table class="sum">
       <tr><td>New number of months</td><td class="r">${newMonths}</td></tr>
       ${withCharge
-        ? html`<tr><td>New total (${rs(s.principal)} + ${RATE_PERCENT}% x ${charged})</td><td class="r">${rs(newTotal)}</td></tr>
+        ? html`<tr><td>New total (${rs(s.principal)} + ${R}% x ${charged}${adjText})</td><td class="r">${rs(newTotal)}</td></tr>
           <tr><td>Extra charge</td><td class="r">${rs(newTotal - s.totalToPay)}</td></tr>`
         : html`<tr><td>Total (no change)</td><td class="r">${rs(newTotal)}</td></tr>
           <tr><td>Extra charge</td><td class="r">Rs 0</td></tr>`}
@@ -215,7 +290,7 @@ export async function render(el, saleId) {
       box.innerHTML = html`<p class="bad-text">You can remove 1 to ${s.months - s.lowestMonths} month(s).</p>`.s; return null;
     }
     const charged = Math.min(s.chargedMonths, newMonths);
-    const newTotal = totalFor(s.principal, charged);
+    const newTotal = planTotal(pl, charged);
     const left = newTotal - s.paidSoFar;
     if (left <= 0) {
       box.innerHTML = html`<p class="bad-text">The customer has already paid ${rs(s.paidSoFar)}, which covers the total for ${newMonths} month(s) (${rs(newTotal)}). Use "Pay everything now" instead.</p>`.s;
@@ -224,7 +299,7 @@ export async function render(el, saleId) {
     const openMonths = newMonths - s.installments.filter((r) => r.no <= newMonths && r.status === 'closed').length;
     box.innerHTML = html`<table class="sum">
       <tr><td>New number of months</td><td class="r">${newMonths}</td></tr>
-      <tr><td>New total (${rs(s.principal)} + ${RATE_PERCENT}% x ${charged})</td><td class="r">${rs(newTotal)}</td></tr>
+      <tr><td>New total (${rs(s.principal)} + ${R}% x ${charged}${adjText})</td><td class="r">${rs(newTotal)}</td></tr>
       <tr><td>Customer saves</td><td class="r good-text">${rs(s.totalToPay - newTotal)}</td></tr>
       <tr><td>Already paid</td><td class="r">${rs(s.paidSoFar)}</td></tr>
       <tr class="strong"><td>Still to pay after this</td><td class="r">${rs(left)}</td></tr>
@@ -247,7 +322,7 @@ export async function render(el, saleId) {
   $('#ext-btn').onclick = (e) => act(e.target, async () => {
     const p = extPreview();
     if (!p) throw new ApiError('Check the number of months.');
-    const kind = p.withCharge ? `with ${RATE_PERCENT}% for each extra month` : 'as a FAVOUR (no extra charge)';
+    const kind = p.withCharge ? `with ${R}% for each extra month` : 'as a FAVOUR (no extra charge)';
     if (!confirm(`Give ${p.extra} more month(s) ${kind}?\n\nNew total: ${rs(p.newTotal)}\nStill to pay: ${rs(p.left)}`)) return;
     await post(`/api/sales/${s.id}/extend`, { extraMonths: p.extra, withCharge: p.withCharge, date: readDate('#ext-date') });
     toast('More time given. The plan was updated.');

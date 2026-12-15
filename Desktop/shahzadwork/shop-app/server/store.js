@@ -4,7 +4,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
   createPlan, applyPayment, payoffFigures, closeAllRows, extendPlan, earlyFinishFigures, shortenPlan, lowestMonths,
-  currentInstallment, dueByDate, addMonths, MAX_MONTHS, MAX_EXTEND, RATE_PERCENT,
+  currentInstallment, dueByDate, rollMissed, hasMissed, addMonths, MAX_MONTHS, MAX_EXTEND, RATE_PERCENT,
 } from '../shared/engine.js';
 import { formatMoney } from '../shared/money.js';
 
@@ -101,6 +101,17 @@ CREATE TABLE IF NOT EXISTS supplier_payments (
   amount INTEGER NOT NULL,
   note TEXT
 );
+-- Goods the shop sent back to the supplier it bought them from. amount = what the
+-- supplier takes off the bill (the price the shop paid that supplier for them).
+CREATE TABLE IF NOT EXISTS supplier_returns (
+  id INTEGER PRIMARY KEY,
+  supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+  variant_id INTEGER NOT NULL REFERENCES variants(id),
+  return_date TEXT NOT NULL,
+  qty INTEGER NOT NULL CHECK (qty > 0),
+  amount INTEGER NOT NULL,
+  note TEXT
+);
 CREATE TABLE IF NOT EXISTS customers (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -143,7 +154,8 @@ CREATE TABLE IF NOT EXISTS installments (
   due_date TEXT NOT NULL,
   due INTEGER NOT NULL,
   paid INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL CHECK (status IN ('open','closed'))
+  status TEXT NOT NULL CHECK (status IN ('open','closed')),
+  received INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS receipts (
   id INTEGER PRIMARY KEY,
@@ -222,12 +234,29 @@ function isoDate(value, name) {
 export class Store {
   constructor(file) {
     this.db = new DatabaseSync(file);
+    this.guard = null; // set by the server: stops every change when the license is not valid
+    this.inTx = false;
     this.db.exec(SCHEMA);
     // Upgrade older databases in place (no data is lost).
     const saleCols = this.all('PRAGMA table_info(sales)').map((c) => c.name);
     if (!saleCols.includes('returned_on')) this.db.exec('ALTER TABLE sales ADD COLUMN returned_on TEXT');
-    // Months the 4% is charged for. Empty means "same as months" (no favour months given).
+    // Months the commission is charged for. Empty means "same as months" (no favour months given).
     if (!saleCols.includes('charged_months')) this.db.exec('ALTER TABLE sales ADD COLUMN charged_months INTEGER');
+    // Commission per month chosen at the time of sale, in hundredths of a percent (400 = 4%).
+    // Empty for older sales, which all used 4%.
+    if (!saleCols.includes('rate_bp')) this.db.exec('ALTER TABLE sales ADD COLUMN rate_bp INTEGER');
+    // Change the admin made to the worked-out total (for example +10 for 1,240 -> 1,250).
+    if (!saleCols.includes('total_adjust')) this.db.exec('ALTER TABLE sales ADD COLUMN total_adjust INTEGER NOT NULL DEFAULT 0');
+    // Money the customer actually handed over in each month (paid can be less when they paid extra).
+    const instCols = this.all('PRAGMA table_info(installments)').map((c) => c.name);
+    if (!instCols.includes('received')) {
+      this.db.exec('ALTER TABLE installments ADD COLUMN received INTEGER NOT NULL DEFAULT 0');
+      this.db.exec('UPDATE installments SET received = paid');
+    }
+    // moved = money of a missed month that was moved to the next month;
+    // carried = money from missed months sitting in this month, not paid yet.
+    if (!instCols.includes('moved')) this.db.exec('ALTER TABLE installments ADD COLUMN moved INTEGER NOT NULL DEFAULT 0');
+    if (!instCols.includes('carried')) this.db.exec('ALTER TABLE installments ADD COLUMN carried INTEGER NOT NULL DEFAULT 0');
     // Deleted products and categories that have old records are only marked, never removed,
     // so old sales and supplier records keep their names.
     for (const t of ['products', 'categories']) {
@@ -242,7 +271,9 @@ export class Store {
 
   // Runs fn inside a transaction. Any error undoes everything.
   tx(fn) {
+    if (this.guard) this.guard();
     this.db.exec('BEGIN IMMEDIATE');
+    this.inTx = true;
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -250,6 +281,8 @@ export class Store {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    } finally {
+      this.inTx = false;
     }
   }
 
@@ -262,6 +295,7 @@ export class Store {
   }
 
   run(sql, ...params) {
+    if (this.guard && !this.inTx) this.guard();
     return this.db.prepare(sql).run(...params);
   }
 
@@ -480,7 +514,7 @@ export class Store {
       if (!cur) fail('Supplier not found');
       const owed = this.supplierOwed(id);
       if (owed > 0) fail(`Cannot delete ${cur.name}: the shop still has to pay ${rsText(owed)}. Pay it first, then delete.`);
-      const used = this.one('SELECT id FROM purchases WHERE supplier_id = ? UNION SELECT id FROM supplier_payments WHERE supplier_id = ? LIMIT 1', id, id);
+      const used = this.one('SELECT id FROM purchases WHERE supplier_id = ? UNION SELECT id FROM supplier_payments WHERE supplier_id = ? UNION SELECT id FROM supplier_returns WHERE supplier_id = ? LIMIT 1', id, id, id);
       if (used) this.run('UPDATE suppliers SET active = 0 WHERE id = ?', id);
       else this.run('DELETE FROM suppliers WHERE id = ?', id);
       return true;
@@ -490,7 +524,8 @@ export class Store {
   supplierOwed(supplierId) {
     const bought = this.one('SELECT COALESCE(SUM(total - paid_now), 0) AS v FROM purchases WHERE supplier_id = ?', supplierId).v;
     const paid = this.one('SELECT COALESCE(SUM(amount), 0) AS v FROM supplier_payments WHERE supplier_id = ?', supplierId).v;
-    return Number(bought) - Number(paid);
+    const returned = this.one('SELECT COALESCE(SUM(amount), 0) AS v FROM supplier_returns WHERE supplier_id = ?', supplierId).v;
+    return Number(bought) - Number(paid) - Number(returned);
   }
 
   listSuppliers() {
@@ -515,7 +550,115 @@ export class Store {
       'SELECT id, pay_date, amount, note FROM supplier_payments WHERE supplier_id = ? ORDER BY pay_date DESC, id DESC',
       id,
     );
-    return { ...supplier, owed: this.supplierOwed(id), purchases, payments };
+    const returns = this.all(
+      `SELECT r.id, r.return_date, r.qty, r.amount, r.note, p.name || ' - ' || v.name AS label
+       FROM supplier_returns r JOIN variants v ON v.id = r.variant_id JOIN products p ON p.id = v.product_id
+       WHERE r.supplier_id = ? ORDER BY r.return_date DESC, r.id DESC`,
+      id,
+    );
+    return { ...supplier, owed: this.supplierOwed(id), purchases, payments, returns, returnable: this.returnableTo(id) };
+  }
+
+  // ----- Sending goods back to a supplier -----
+  // Only goods bought from THIS supplier, and only as many as are in the shop now and
+  // were not already sent back. The supplier takes off the price the shop paid him
+  // (his average price if he sold it more than once at different prices).
+  returnableTo(supplierId) {
+    return this.all(
+      `SELECT v.id AS variantId, p.name || ' - ' || v.name AS label, v.unit, v.stock AS inShop,
+         b.qty AS bought, b.cost AS boughtCost,
+         COALESCE((SELECT SUM(r.qty) FROM supplier_returns r WHERE r.supplier_id = ? AND r.variant_id = v.id), 0) AS returnedQty,
+         COALESCE((SELECT SUM(r.amount) FROM supplier_returns r WHERE r.supplier_id = ? AND r.variant_id = v.id), 0) AS returnedCost
+       FROM (SELECT pi.variant_id, SUM(pi.qty) AS qty, SUM(pi.qty * pi.unit_cost) AS cost
+               FROM purchase_items pi JOIN purchases pu ON pu.id = pi.purchase_id
+              WHERE pu.supplier_id = ? GROUP BY pi.variant_id) b
+       JOIN variants v ON v.id = b.variant_id JOIN products p ON p.id = v.product_id
+       ORDER BY p.name COLLATE NOCASE, v.name COLLATE NOCASE`,
+      supplierId, supplierId, supplierId,
+    ).map((r) => {
+      const left = Math.max(0, Number(r.bought) - Number(r.returnedQty));
+      const costLeft = Math.max(0, Number(r.boughtCost) - Number(r.returnedCost));
+      return {
+        variantId: r.variantId,
+        label: r.label,
+        unit: r.unit,
+        bought: Number(r.bought),
+        returned: Number(r.returnedQty),
+        inShop: Number(r.inShop),
+        canReturn: Math.min(left, Number(r.inShop)),
+        // Price for one = what is still owed for the pieces not sent back, shared evenly.
+        priceForOne: left > 0 ? Math.round(costLeft / left) : 0,
+        left,
+        costLeft,
+      };
+    });
+  }
+
+  // input: { variantId, qty, date, note }
+  returnToSupplier(supplierId, input) {
+    const id = whole(supplierId, 'Supplier', { min: 1 });
+    const variantId = whole(input.variantId, 'Item', { min: 1 });
+    const qty = whole(input.qty, 'How many', { min: 1 });
+    const date = isoDate(input.date, 'Date');
+    const note = text(input.note, 'Note', { required: false });
+    return this.tx(() => {
+      if (!this.one('SELECT id FROM suppliers WHERE id = ?', id)) fail('Supplier not found');
+      const r = this.returnableTo(id).find((x) => x.variantId === variantId);
+      if (!r) fail('This item was not bought from this supplier');
+      if (r.canReturn === 0) {
+        fail(r.inShop === 0 ? `No ${r.label} is in the shop now` : `All ${r.label} bought from this supplier were already sent back`);
+      }
+      if (qty > r.canReturn) fail(`You can send back at most ${r.canReturn} of ${r.label}`);
+      // Exact money: sending back all that is left takes off exactly what is left.
+      const amount = qty === r.left ? r.costLeft : Math.round((r.costLeft * qty) / r.left);
+
+      const owedBefore = this.supplierOwed(id);
+      const returnId = Number(this.run(
+        'INSERT INTO supplier_returns (supplier_id, variant_id, return_date, qty, amount, note) VALUES (?, ?, ?, ?, ?, ?)',
+        id, variantId, date, qty, amount, note,
+      ).lastInsertRowid);
+      this.changeStockValue(variantId, -qty, -amount);
+      this.run(
+        'INSERT INTO stock_moves (variant_id, qty, reason, ref, move_date) VALUES (?, ?, ?, ?, ?)',
+        variantId, -qty, 'returned to supplier', `supplier return ${returnId}`, date,
+      );
+      // If the shop has now paid this supplier more than it owes, he gives that money back.
+      let moneyBack = 0;
+      const owed = this.supplierOwed(id);
+      if (owed < 0) {
+        moneyBack = -owed;
+        this.run(
+          'INSERT INTO supplier_payments (supplier_id, pay_date, amount, note) VALUES (?, ?, ?, ?)',
+          id, date, -moneyBack, `Money back from supplier for goods sent back (${r.label} x${qty})`,
+        );
+      }
+      return { id: returnId, amount, moneyBack, offBill: amount - moneyBack, owedBefore, owed: this.supplierOwed(id) };
+    });
+  }
+
+  // Undo a return typed by mistake: the goods come back into the shop and the bill goes back up.
+  deleteSupplierReturn(returnId) {
+    return this.tx(() => {
+      const r = this.one('SELECT * FROM supplier_returns WHERE id = ?', returnId);
+      if (!r) fail('Return not found');
+      this.run('DELETE FROM supplier_returns WHERE id = ?', returnId);
+      this.changeStockValue(r.variant_id, r.qty, r.amount);
+      this.run(
+        'INSERT INTO stock_moves (variant_id, qty, reason, ref, move_date) VALUES (?, ?, ?, ?, ?)',
+        r.variant_id, r.qty, 'supplier return undone', `supplier return ${returnId}`, localToday(),
+      );
+      return { owed: this.supplierOwed(r.supplier_id) };
+    });
+  }
+
+  // Add or take away goods and their bought value; the average supplier price follows.
+  changeStockValue(variantId, qtyChange, valueChange) {
+    const v = this.one('SELECT stock, supplier_cost FROM variants WHERE id = ?', variantId);
+    const newStock = v.stock + qtyChange;
+    if (newStock < 0) fail('Not enough of this item in the shop');
+    let avg = v.supplier_cost;
+    if (newStock > 0) avg = Math.round(Math.max(0, v.stock * v.supplier_cost + valueChange) / newStock);
+    this.run('UPDATE variants SET stock = ?, supplier_cost = ? WHERE id = ?', newStock, avg, variantId);
   }
 
   // Every time stock of this product was bought: date, supplier, type, quantity, price.
@@ -693,7 +836,8 @@ export class Store {
         );
       }
     }
-    return { total, moneyBack, owed: pu.supplier_id ? this.supplierOwed(pu.supplier_id) : 0 };
+    // movedToOtherBills: extra paid on this entry that now counts towards this supplier's other bills.
+    return { total, moneyBack, movedToOtherBills: Math.max(0, extraPaid - moneyBack), owed: pu.supplier_id ? this.supplierOwed(pu.supplier_id) : 0 };
   }
 
   // ---------- Customers ----------
@@ -765,18 +909,73 @@ export class Store {
     );
   }
 
-  customerDetail(id) {
+  // Customers screen: each customer with what they owe, whether they are late, and their next payment.
+  // (The New Sale customer search keeps using listCustomers.)
+  customersOverview(search = '', today = localToday()) {
+    const list = this.listCustomers(search);
+    const due = this.dueList(today).items;
+    const counts = new Map(this.all(
+      `SELECT customer_id AS id, COUNT(*) AS n FROM sales WHERE customer_id IS NOT NULL GROUP BY customer_id`,
+    ).map((r) => [r.id, r.n]));
+    const out = list.map((c) => {
+      const mine = due.filter((d) => d.customerId === c.id);
+      const owes = mine.reduce((a, d) => a + d.balance, 0);
+      const lateItems = mine.filter((d) => d.status === 'overdue' || d.status === 'period ended');
+      const lateAmount = lateItems.reduce((a, d) => a + d.amountDue, 0);
+      const lateMonths = lateItems.reduce((a, d) => Math.max(a, d.lateMonths), 0);
+      const next = mine.slice().sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0] || null;
+      const sales = counts.get(c.id) || 0;
+      let status = 'no sales';
+      if (lateItems.length) status = 'late';
+      else if (owes > 0) status = 'running';
+      else if (sales > 0) status = 'all paid';
+      return {
+        ...c, sales, owes, lateAmount, lateMonths, status,
+        nextDate: next ? next.dueDate : null,
+        nextAmount: next ? next.amountDue : 0,
+      };
+    });
+    const rank = { late: 0, running: 1, 'all paid': 2, 'no sales': 3 };
+    out.sort((a, b) => rank[a.status] - rank[b.status]);
+    return out;
+  }
+
+  customerDetail(id, today = localToday()) {
     const c = this.one('SELECT * FROM customers WHERE id = ?', id);
     if (!c) fail('Customer not found');
     const sales = this.all(
       'SELECT id FROM sales WHERE customer_id = ? ORDER BY sale_date DESC, id DESC', id,
     ).map((s) => this.saleDetail(s.id));
-    return { ...c, sales };
+    // Every payment this customer made (and money given back), all sales together.
+    const payments = this.all(
+      `SELECT r.id, r.sale_id AS saleId, r.kind, r.amount, r.receipt_date AS date, r.note
+       FROM receipts r JOIN sales s ON s.id = r.sale_id
+       WHERE s.customer_id = ? ORDER BY r.receipt_date DESC, r.id DESC`, id,
+    );
+    // Last money paid towards installments (cash sales are not counted here).
+    const lastIn = payments.find((p) => p.amount > 0 && ['advance', 'installment', 'payoff'].includes(p.kind));
+    const keptOnReturn = (saleId) => payments.filter((p) => p.saleId === saleId).reduce((a, p) => a + p.amount, 0);
+    const late = this.dueList(today).items.filter(
+      (d) => d.customerId === c.id && (d.status === 'overdue' || d.status === 'period ended'),
+    );
+    const summary = {
+      // A returned sale counts only the money the shop kept from it.
+      totalBought: sales.reduce((a, s) => a + (s.status === 'returned' ? keptOnReturn(s.id)
+        : (s.saleType === 'cash' ? s.cashTotal : s.totalToPay + (s.advance || 0))), 0),
+      totalPaid: payments.reduce((a, p) => a + p.amount, 0),
+      owes: sales.filter((s) => s.saleType === 'installment').reduce((a, s) => a + Math.max(0, s.balance), 0),
+      lateAmount: late.reduce((a, d) => a + d.amountDue, 0),
+      lateMonths: late.reduce((a, d) => Math.max(a, d.lateMonths), 0),
+      lastPaidDate: lastIn ? lastIn.date : null,
+      lastPaidAmount: lastIn ? lastIn.amount : 0,
+    };
+    return { ...c, sales, payments, summary };
   }
 
   // ---------- Sales ----------
 
-  // input: { customerId?, date, saleType: 'cash'|'installment', lines: [{variantId, qty, unitPrice}], advance?, months?, note? }
+  // input: { customerId?, date, saleType: 'cash'|'installment', lines: [{variantId, qty, unitPrice}],
+  //          advance?, months?, ratePercent? (default 4), totalToPay? (typed total, optional), note? }
   addSale(input) {
     const date = isoDate(input.date, 'Date');
     const type = input.saleType;
@@ -812,6 +1011,15 @@ export class Store {
         if (v.stock < qty) fail(`Not enough stock for "${v.name}". Stock: ${v.stock}, wanted: ${qty}`);
       }
 
+      // A cash sale's total can be changed by hand (a different price for this customer).
+      if (type === 'cash' && input.totalPrice !== undefined && input.totalPrice !== null && input.totalPrice !== '') {
+        cashTotal = whole(input.totalPrice, 'Total price', { min: 1 });
+      }
+      // The price can be lowered, but never below what the goods cost from the supplier.
+      if (cashTotal < costTotal) {
+        fail(`Price cannot be less than the supplier price (Rs ${(costTotal / 100).toLocaleString('en-PK')})`);
+      }
+
       const advance = type === 'installment' ? whole(input.advance ?? 0, 'Advance') : 0;
       let plan = null;
       let months = 0;
@@ -819,7 +1027,12 @@ export class Store {
         months = whole(input.months, 'Months', { min: 1 });
         if (months > MAX_MONTHS) fail(`Months cannot be more than ${MAX_MONTHS}`);
         try {
-          plan = createPlan({ cashPrice: cashTotal, advance, months, startDate: date });
+          const typed = input.totalToPay === undefined || input.totalToPay === null || input.totalToPay === ''
+            ? undefined : whole(input.totalToPay, 'Total to pay', { min: 1 });
+          plan = createPlan({
+            cashPrice: cashTotal, advance, months, startDate: date,
+            ratePercent: input.ratePercent ?? RATE_PERCENT, totalToPay: typed,
+          });
         } catch (err) {
           fail(err.message);
         }
@@ -831,9 +1044,10 @@ export class Store {
 
       const saleId = Number(this.run(
         `INSERT INTO sales (customer_id, sale_date, sale_type, cash_total, cost_total, advance, principal,
-                            interest, total_to_pay, months, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                            interest, total_to_pay, months, rate_bp, total_adjust, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         customerId, date, type, cashTotal, costTotal, advance, principal, interest, totalToPay, months,
+        type === 'cash' ? null : plan.rateBp, type === 'cash' ? 0 : plan.adjustment,
         text(input.note, 'Note', { required: false }), now,
       ).lastInsertRowid);
 
@@ -882,12 +1096,12 @@ export class Store {
   // Rebuilds the schedule object the engine expects from stored rows and sale totals.
   planOf(saleId) {
     const sale = this.one(
-      'SELECT principal, total_to_pay, months, charged_months FROM sales WHERE id = ?',
+      'SELECT principal, total_to_pay, months, charged_months, rate_bp, total_adjust FROM sales WHERE id = ?',
       saleId,
     );
     if (!sale) fail('Sale not found');
     const rows = this.all(
-      'SELECT no, due_date AS dueDate, due, paid, status FROM installments WHERE sale_id = ? ORDER BY no',
+      'SELECT no, due_date AS dueDate, due, paid, status, moved, carried FROM installments WHERE sale_id = ? ORDER BY no',
       saleId,
     );
     return {
@@ -896,6 +1110,8 @@ export class Store {
       totalToPay: sale.total_to_pay,
       months: sale.months,
       chargedMonths: sale.charged_months ?? sale.months,
+      rateBp: sale.rate_bp ?? RATE_PERCENT * 100,
+      adjustment: sale.total_adjust || 0,
     };
   }
 
@@ -906,14 +1122,38 @@ export class Store {
     ).v);
   }
 
-  saveRows(saleId, rows) {
+  // Saves the month rows. `receivedNow` = { monthNo, amount }: money handed over now, kept
+  // on the month it was paid in. Money received earlier stays with its month.
+  saveRows(saleId, rows, receivedNow = null) {
+    const before = new Map(this.all('SELECT no, received FROM installments WHERE sale_id = ?', saleId)
+      .map((x) => [x.no, x.received]));
     this.run('DELETE FROM installments WHERE sale_id = ?', saleId);
+    const lastNo = rows.length ? rows[rows.length - 1].no : 0;
+    // A removed month never has money on it, but if it ever did, keep it on the last month.
+    let orphan = 0;
+    for (const [no, got] of before) if (no > lastNo) orphan += got;
     for (const r of rows) {
+      let received = before.get(r.no) || 0;
+      if (receivedNow && receivedNow.monthNo === r.no) received += receivedNow.amount;
+      if (r.no === lastNo) received += orphan;
       this.run(
-        'INSERT INTO installments (sale_id, no, due_date, due, paid, status) VALUES (?, ?, ?, ?, ?, ?)',
-        saleId, r.no, r.dueDate, r.due, r.paid, r.status,
+        'INSERT INTO installments (sale_id, no, due_date, due, paid, status, received, moved, carried) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        saleId, r.no, r.dueDate, r.due, r.paid, r.status, received, r.moved || 0, r.carried || 0,
       );
     }
+  }
+
+  // Moves the money of months not paid on time to the next month, as of `date`, and saves it.
+  // Called before every payment or change, so the months are right on that date.
+  rollSale(saleId, date) {
+    const plan = this.planOf(saleId);
+    if (hasMissed(plan.rows, date)) this.saveRows(saleId, rollMissed(plan.rows, date));
+  }
+
+  // The month a payment made now counts in: the first month not yet paid (else the last one).
+  currentMonthNo(plan) {
+    const open = plan.rows.find((r) => r.status === 'open');
+    return open ? open.no : plan.rows[plan.rows.length - 1].no;
   }
 
   // Full picture of one sale for the screens.
@@ -929,19 +1169,36 @@ export class Store {
       'SELECT id, kind, amount, receipt_date, note FROM receipts WHERE sale_id = ? ORDER BY receipt_date, id',
       saleId,
     );
-    const installments = this.all(
-      'SELECT no, due_date AS dueDate, due, paid, status FROM installments WHERE sale_id = ? ORDER BY no',
-      saleId,
-    );
+    const today = localToday();
+    // Shown as of today: months not paid on time are already moved to the next month.
+    const received = new Map(this.all('SELECT no, received FROM installments WHERE sale_id = ?', saleId)
+      .map((x) => [x.no, x.received]));
     const applied = this.appliedMoney(saleId);
     const returned = Boolean(s.returned_on);
     const balance = s.sale_type === 'installment' && !returned ? s.total_to_pay - applied : 0;
     const open = s.sale_type === 'installment' && balance > 0;
     const plan = this.planOf(saleId);
+    if (open) plan.rows = rollMissed(plan.rows, today);
+    const installments = plan.rows.map((r) => ({ ...r, received: received.get(r.no) || 0 }));
     const moneyPaid = Number(this.one(
       'SELECT COALESCE(SUM(amount), 0) AS v FROM receipts WHERE sale_id = ?', saleId,
     ).v);
+    // Profit of this sale, the same number the reports use. It changes with more time,
+    // fewer months, an early finish or a return.
+    const profitTotal = Number(this.one(
+      'SELECT COALESCE(SUM(amount), 0) AS v FROM profit_entries WHERE sale_id = ?', saleId,
+    ).v);
+    // Profit already in hand: every rupee the customer pays carries the same share of profit.
+    // Example: total money 2,976 with profit 976 -> each 100 paid brings 32.80 of profit.
+    const customerPays = s.sale_type === 'installment' ? s.advance + s.total_to_pay : s.cash_total;
+    let profitEarned = 0;
+    if (returned) profitEarned = profitTotal; // money kept on a return is already in hand
+    else if (customerPays > 0) {
+      profitEarned = Math.round((profitTotal * Math.min(moneyPaid, customerPays)) / customerPays);
+    }
     return {
+      profitTotal,
+      profitEarned,
       id: s.id,
       saleDate: s.sale_date,
       saleType: s.sale_type,
@@ -954,10 +1211,12 @@ export class Store {
       interest: s.interest,
       totalToPay: s.total_to_pay,
       months: s.months,
-      // Months the 4% is charged for (less than months when free months were given as a favour).
+      // Months the commission is charged for (less than months when free months were given as a favour).
       chargedMonths: s.charged_months ?? s.months,
       lowestMonths: s.sale_type === 'installment' && s.months ? lowestMonths(plan) : null,
-      ratePercent: RATE_PERCENT,
+      // Commission % per month chosen for this sale, and the change the admin made to the total.
+      ratePercent: s.sale_type === 'installment' ? (s.rate_bp ?? RATE_PERCENT * 100) / 100 : null,
+      totalAdjust: s.total_adjust || 0,
       note: s.note,
       receipts,
       installments,
@@ -970,7 +1229,7 @@ export class Store {
       moneyPaid,
       canReturn: !returned,
       next: open ? currentInstallment(plan.rows) : null,
-      lateNow: open ? dueByDate(plan.rows, localToday()) : { months: 0, amount: 0 },
+      lateNow: open ? dueByDate(plan.rows, today) : { months: 0, amount: 0 },
       payoff: open ? payoffFigures(plan, applied) : null,
       canExtend: open,
     };
@@ -984,14 +1243,16 @@ export class Store {
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (date < sale.sale_date) fail(`Date cannot be before the sale date (${sale.sale_date})`);
       if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale. There is nothing to pay later');
       const applied = this.appliedMoney(saleId);
       if (sale.total_to_pay - applied <= 0) fail('This sale is already fully paid');
 
+      this.rollSale(saleId, date);
       const plan = this.planOf(saleId);
       const { rows, refund } = applyPayment(plan, amount);
-      this.saveRows(saleId, rows);
+      this.saveRows(saleId, rows, { monthNo: this.currentMonthNo(plan), amount });
       const now = new Date().toISOString();
       this.run(
         'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1004,17 +1265,17 @@ export class Store {
         );
       }
 
-      // Finished before the last month? Then 4% is charged only for the months used.
+      // Finished before the last month? Then the commission is charged only for the months used.
       const early = earlyFinishFigures(plan, rows, applied + amount - refund);
       if (!early) return { refund, earlyFinish: null };
       this.run(
         'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
         saleId, 'refund', -early.refund, date,
-        `Finished early in ${early.monthsUsed} month(s): 4% refunded for unused months`, now,
+        `Finished early in ${early.monthsUsed} month(s): commission refunded for unused months`, now,
       );
       this.run(
-        'UPDATE sales SET total_to_pay = ?, interest = ? WHERE id = ?',
-        early.entitledTotal, early.entitledTotal - sale.principal, saleId,
+        'UPDATE sales SET total_to_pay = ?, interest = ?, charged_months = ? WHERE id = ?',
+        early.entitledTotal, early.entitledTotal - sale.principal, Math.min(early.monthsUsed, plan.chargedMonths), saleId,
       );
       this.run(
         'INSERT INTO profit_entries (sale_id, entry_date, amount, reason) VALUES (?, ?, ?, ?)',
@@ -1039,16 +1300,24 @@ export class Store {
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (date < sale.sale_date) fail(`Date cannot be before the sale date (${sale.sale_date})`);
       if (sale.returned_on) fail('This sale was already returned');
 
       const paid = Number(this.one(
         'SELECT COALESCE(SUM(amount), 0) AS v FROM receipts WHERE sale_id = ?', saleId,
       ).v);
+      // The admin chooses how much to give back: from 0 up to all the customer paid.
+      // Whatever the shop keeps is profit of this sale (the item itself is back in stock).
+      const refund = input.refund === undefined || input.refund === null || input.refund === ''
+        ? paid : whole(input.refund, 'Money to give back');
+      if (refund > paid) fail(`Money to give back cannot be more than the customer paid (${rsText(paid)})`);
+      const kept = paid - refund;
       const now = new Date().toISOString();
-      if (paid > 0) {
+      if (refund > 0) {
         this.run(
           'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-          saleId, 'refund', -paid, date, `Item returned: all money paid back${note ? ` (${note})` : ''}`, now,
+          saleId, 'refund', -refund, date,
+          `Item returned: ${kept === 0 ? 'all money paid back' : `paid back ${rsText(refund)}, shop kept ${rsText(kept)}`}${note ? ` (${note})` : ''}`, now,
         );
       }
 
@@ -1067,36 +1336,39 @@ export class Store {
       const profitSoFar = Number(this.one(
         'SELECT COALESCE(SUM(amount), 0) AS v FROM profit_entries WHERE sale_id = ?', saleId,
       ).v);
-      if (profitSoFar !== 0) {
+      // The sale's profit becomes the money the shop kept (0 when all is paid back).
+      if (kept - profitSoFar !== 0) {
         this.run(
           'INSERT INTO profit_entries (sale_id, entry_date, amount, reason) VALUES (?, ?, ?, ?)',
-          saleId, date, -profitSoFar, 'item returned',
+          saleId, date, kept - profitSoFar, kept > 0 ? 'item returned, shop kept part of the money' : 'item returned',
         );
       }
       this.run('UPDATE sales SET returned_on = ? WHERE id = ?', date, saleId);
       this.run(
         'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
-        saleId, date, 'return', `Returned. Paid back ${paid}. ${note || ''}`.trim(), now,
+        saleId, date, 'return', `Returned. Paid back ${refund}, kept ${kept}. ${note || ''}`.trim(), now,
       );
-      return { refunded: paid, itemsBack: items.reduce((a, i) => a + i.qty, 0) };
+      return { refunded: refund, kept, itemsBack: items.reduce((a, i) => a + i.qty, 0) };
     });
   }
 
-  // Customer closes the account early: 4% only for the months actually used.
+  // Customer closes the account early: commission only for the months actually used.
   earlyPayoff(saleId, input) {
     const date = isoDate(input.date, 'Date');
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (date < sale.sale_date) fail(`Date cannot be before the sale date (${sale.sale_date})`);
       if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale');
       const applied = this.appliedMoney(saleId);
       if (sale.total_to_pay - applied <= 0) fail('This sale is already fully paid');
 
+      this.rollSale(saleId, date);
       const plan = this.planOf(saleId);
       const fig = payoffFigures(plan, applied);
       const rows = closeAllRows(plan);
-      this.saveRows(saleId, rows);
+      this.saveRows(saleId, rows, fig.amountDue > 0 ? { monthNo: this.currentMonthNo(plan), amount: fig.amountDue } : null);
 
       const now = new Date().toISOString();
       if (fig.amountDue > 0) {
@@ -1107,13 +1379,13 @@ export class Store {
       } else if (fig.amountDue < 0) {
         this.run(
           'INSERT INTO receipts (sale_id, kind, amount, receipt_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-          saleId, 'refund', fig.amountDue, date, 'Early payoff: 4% refunded for unused months', now,
+          saleId, 'refund', fig.amountDue, date, 'Early payoff: commission refunded for unused months', now,
         );
       }
       const change = fig.entitledTotal - sale.total_to_pay;
       this.run(
-        'UPDATE sales SET total_to_pay = ?, interest = ? WHERE id = ?',
-        fig.entitledTotal, fig.entitledTotal - sale.principal, saleId,
+        'UPDATE sales SET total_to_pay = ?, interest = ?, charged_months = ? WHERE id = ?',
+        fig.entitledTotal, fig.entitledTotal - sale.principal, Math.min(fig.monthsUsed, plan.chargedMonths), saleId,
       );
       if (change !== 0) {
         this.run(
@@ -1132,7 +1404,7 @@ export class Store {
   }
 
   // Admin extends the time and chooses:
-  //  withCharge true  (default): 4% of the original principal for each extra month.
+  //  withCharge true  (default): the sale's commission % of the original principal for each extra month.
   //  withCharge false (favour):  more months, same total, no extra charge.
   // Payments already made are subtracted. Any change in total is recorded as profit
   // on the extension date.
@@ -1140,17 +1412,19 @@ export class Store {
     const extraMonths = whole(input.extraMonths, 'Extra months', { min: 1 });
     if (extraMonths > MAX_EXTEND) fail(`You can add at most ${MAX_EXTEND} months at once`);
     if (input.withCharge !== undefined && typeof input.withCharge !== 'boolean') {
-      fail('Choose: with 4% or no extra charge');
+      fail('Choose: with the commission or no extra charge');
     }
     const withCharge = input.withCharge !== false;
     const date = isoDate(input.date, 'Date');
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (date < sale.sale_date) fail(`Date cannot be before the sale date (${sale.sale_date})`);
       if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale');
       if (sale.months + extraMonths > MAX_MONTHS) fail(`Total months cannot be more than ${MAX_MONTHS}`);
       const applied = this.appliedMoney(saleId);
+      if (sale.total_to_pay - applied > 0) this.rollSale(saleId, date);
       let result;
       try {
         result = extendPlan({
@@ -1178,7 +1452,7 @@ export class Store {
         'INSERT INTO sale_events (sale_id, event_date, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)',
         saleId, date, 'extension',
         withCharge
-          ? `Extended from ${sale.months} to ${result.months} months with 4%. Total recalculated from ${sale.principal} principal: ${sale.total_to_pay} -> ${result.totalToPay}. Paid so far ${applied}`
+          ? `Extended from ${sale.months} to ${result.months} months with ${(sale.rate_bp ?? RATE_PERCENT * 100) / 100}%. Total recalculated from ${sale.principal} principal: ${sale.total_to_pay} -> ${result.totalToPay}. Paid so far ${applied}`
           : `Extended from ${sale.months} to ${result.months} months as a favour (no extra charge). Total stays ${result.totalToPay}. Paid so far ${applied}`,
         new Date().toISOString(),
       );
@@ -1191,7 +1465,7 @@ export class Store {
     });
   }
 
-  // Customer wants to finish in fewer months: the total is recalculated with 4% for
+  // Customer wants to finish in fewer months: the total is recalculated with the sale's commission for
   // the new number of months only. Payments already made are subtracted.
   // The lower total is recorded as a profit change on this date.
   shortenSale(saleId, input) {
@@ -1200,9 +1474,11 @@ export class Store {
     return this.tx(() => {
       const sale = this.one('SELECT * FROM sales WHERE id = ?', saleId);
       if (!sale) fail('Sale not found');
+      if (date < sale.sale_date) fail(`Date cannot be before the sale date (${sale.sale_date})`);
       if (sale.returned_on) fail('This sale was returned. Nothing more can be paid or changed');
       if (sale.sale_type !== 'installment') fail('This is a cash sale');
       const applied = this.appliedMoney(saleId);
+      if (sale.total_to_pay - applied > 0) this.rollSale(saleId, date);
       let result;
       try {
         result = shortenPlan({ plan: this.planOf(saleId), fewerMonths, appliedMoney: applied });
@@ -1236,23 +1512,56 @@ export class Store {
   }
 
   // Sales list for the sales/search screen.
-  listSales({ from, to } = {}) {
+  // Sales list. status: running | completed | both (installments), cash, returned, all.
+  // q: search by customer name, phone, sale number or item name.
+  listSales({ from, to, status = 'all', q = '' } = {}) {
     const f = from ? isoDate(from, 'From') : '0000-01-01';
     const t = to ? isoDate(to, 'To') : '9999-12-31';
-    return this.all(
-      `SELECT s.id, s.sale_date, s.sale_type, s.total_to_pay, s.cash_total, s.returned_on, c.name AS customer_name
+    const rows = this.all(
+      `SELECT s.id, s.sale_date, s.sale_type, s.total_to_pay, s.cash_total, s.returned_on,
+              c.name AS customer_name, c.phone AS customer_phone,
+              (SELECT group_concat(si.product_name || ' - ' || si.variant_name, ', ')
+                 FROM sale_items si WHERE si.sale_id = s.id) AS items,
+              (SELECT COALESCE(SUM(r.amount), 0) FROM receipts r
+                 WHERE r.sale_id = s.id AND r.kind IN ${APPLIED_KINDS}) AS applied
        FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
        WHERE s.sale_date BETWEEN ? AND ?
-       ORDER BY s.sale_date DESC, s.id DESC LIMIT 500`,
+       ORDER BY s.sale_date DESC, s.id DESC`,
       f, t,
     );
+    const wanted = {
+      running: ['running'], completed: ['completed'], both: ['running', 'completed'],
+      cash: ['cash'], returned: ['returned'],
+    }[status];
+    const words = String(q || '').trim().toLowerCase().replace(/^#/, '');
+    const out = [];
+    for (const r of rows) {
+      const balance = r.sale_type === 'installment' ? Math.max(0, r.total_to_pay - Number(r.applied)) : 0;
+      let st;
+      if (r.returned_on) st = 'returned';
+      else if (r.sale_type === 'cash') st = 'cash';
+      else st = balance > 0 ? 'running' : 'completed';
+      if (wanted && !wanted.includes(st)) continue;
+      if (words) {
+        const text = [r.customer_name || 'walk-in', r.customer_phone || '', r.items || ''].join(' ').toLowerCase();
+        if (String(r.id) !== words && !text.includes(words)) continue;
+      }
+      out.push({
+        id: r.id, sale_date: r.sale_date, sale_type: r.sale_type, total_to_pay: r.total_to_pay,
+        cash_total: r.cash_total, returned_on: r.returned_on, customer_name: r.customer_name,
+        customer_phone: r.customer_phone, items: r.items || '', status: st,
+        paid: r.sale_type === 'installment' ? Number(r.applied) : r.cash_total, balance,
+      });
+      if (out.length >= 1000) break;
+    }
+    return out;
   }
 
   // ---------- Due and overdue ----------
 
   dueList(today = localToday()) {
     const open = this.all(
-      `SELECT s.id AS saleId, s.total_to_pay, s.sale_date, c.name AS customerName, c.phone AS customerPhone
+      `SELECT s.id AS saleId, s.customer_id AS customerId, s.total_to_pay, s.sale_date, c.name AS customerName, c.phone AS customerPhone
        FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
        WHERE s.sale_type = 'installment' AND s.returned_on IS NULL`,
     );
@@ -1261,22 +1570,25 @@ export class Store {
       const applied = this.appliedMoney(s.saleId);
       const balance = s.total_to_pay - applied;
       if (balance <= 0) continue;
-      const rows = this.planOf(s.saleId).rows;
+      // As of `today`: months not paid on time are already moved to the next month.
+      const rows = rollMissed(this.planOf(s.saleId).rows, today);
       const next = currentInstallment(rows);
       const late = dueByDate(rows, today);
       const last = rows[rows.length - 1];
       const periodEnded = last.dueDate < today && last.status === 'open';
       let status = 'upcoming';
-      if (next && next.dueDate < today) status = 'overdue';
+      if (late.missed > 0 || (next && next.dueDate < today)) status = 'overdue';
       else if (next && next.dueDate === today) status = 'due today';
       if (periodEnded) status = 'period ended';
       items.push({
         saleId: s.saleId,
+        customerId: s.customerId,
         customerName: s.customerName,
         customerPhone: s.customerPhone,
         balance,
         monthNo: next ? next.no : null,
-        dueDate: next ? next.dueDate : last.dueDate,
+        // For a late customer: the date of the first month not paid on time.
+        dueDate: status === 'overdue' && late.since ? late.since : (next ? next.dueDate : last.dueDate),
         // Money that should be paid now: every open month due today or earlier.
         // For a sale that is not late yet, it is just the next month.
         amountDue: late.months > 0 ? late.amount : (next ? next.amount : balance),
@@ -1340,11 +1652,18 @@ export class Store {
     isoDate(from, 'From');
     isoDate(to, 'To');
     const sum = (sql, ...p) => Number(this.one(sql, ...p).v);
-    const salesCount = sum('SELECT COUNT(*) AS v FROM sales WHERE sale_date BETWEEN ? AND ?', from, to);
-    const cashSalesValue = sum("SELECT COALESCE(SUM(cash_total),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'cash'", from, to);
-    const installmentSalesValue = sum("SELECT COALESCE(SUM(total_to_pay + advance),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'installment'", from, to);
-    const interestCharged = sum("SELECT COALESCE(SUM(interest),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'installment'", from, to);
-    const profit = sum('SELECT COALESCE(SUM(amount),0) AS v FROM profit_entries WHERE entry_date BETWEEN ? AND ?', from, to);
+    // Returned sales are not counted as sales (the item came back and the money was given back).
+    const salesCount = sum('SELECT COUNT(*) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND returned_on IS NULL', from, to);
+    const returnedCount = sum('SELECT COUNT(*) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND returned_on IS NOT NULL', from, to);
+    const cashSalesValue = sum("SELECT COALESCE(SUM(cash_total),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'cash' AND returned_on IS NULL", from, to);
+    const installmentSalesValue = sum("SELECT COALESCE(SUM(total_to_pay + advance),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'installment' AND returned_on IS NULL", from, to);
+    const interestCharged = sum("SELECT COALESCE(SUM(interest),0) AS v FROM sales WHERE sale_date BETWEEN ? AND ? AND sale_type = 'installment' AND returned_on IS NULL", from, to);
+    // Profit belongs to the day the sale was made. Later changes (item returned, more time,
+    // fewer months, early finish) change the profit of that sale day, not the day of the change.
+    const profit = sum(
+      `SELECT COALESCE(SUM(p.amount),0) AS v FROM profit_entries p JOIN sales s ON s.id = p.sale_id
+       WHERE s.sale_date BETWEEN ? AND ?`, from, to,
+    );
     const cashIn = sum('SELECT COALESCE(SUM(amount),0) AS v FROM receipts WHERE receipt_date BETWEEN ? AND ?', from, to);
     const refunds = -sum("SELECT COALESCE(SUM(amount),0) AS v FROM receipts WHERE receipt_date BETWEEN ? AND ? AND kind = 'refund'", from, to);
     const advances = sum("SELECT COALESCE(SUM(amount),0) AS v FROM receipts WHERE receipt_date BETWEEN ? AND ? AND kind = 'advance'", from, to);
@@ -1352,6 +1671,7 @@ export class Store {
     const stockBoughtPaid = sum('SELECT COALESCE(SUM(paid_now),0) AS v FROM purchases WHERE purchase_date BETWEEN ? AND ?', from, to);
     const stockBoughtTotal = sum('SELECT COALESCE(SUM(total),0) AS v FROM purchases WHERE purchase_date BETWEEN ? AND ?', from, to);
     const supplierPaid = sum('SELECT COALESCE(SUM(amount),0) AS v FROM supplier_payments WHERE pay_date BETWEEN ? AND ?', from, to);
+    const supplierReturns = sum('SELECT COALESCE(SUM(amount),0) AS v FROM supplier_returns WHERE return_date BETWEEN ? AND ?', from, to);
 
     // Receivables and stock as of now.
     const receivables = this.all(
@@ -1368,10 +1688,13 @@ export class Store {
       from,
       to,
       salesCount,
+      returnedCount,
       cashSalesValue,
       installmentSalesValue,
       interestCharged,
       profit,
+      // Profit after expenses: what the shop really earned in these dates.
+      netProfit: profit - expenses,
       cashIn,
       advances,
       refunds,
@@ -1379,6 +1702,7 @@ export class Store {
       stockBoughtPaid,
       stockBoughtTotal,
       supplierPaid,
+      supplierReturns,
       netCash: cashIn - expenses - stockBoughtPaid - supplierPaid,
       receivables,
       stockAtCost,
@@ -1391,7 +1715,8 @@ export class Store {
   // Simple sales list for the report: what was sold in the range.
   salesInRange(from, to) {
     return this.all(
-      `SELECT s.id, s.sale_date, s.sale_type, s.cash_total, s.total_to_pay, s.cost_total, c.name AS customer_name
+      `SELECT s.id, s.sale_date, s.sale_type, s.cash_total, s.total_to_pay, s.cost_total, s.returned_on, c.name AS customer_name,
+         (SELECT COALESCE(SUM(p.amount), 0) FROM profit_entries p WHERE p.sale_id = s.id) AS profit
        FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
        WHERE s.sale_date BETWEEN ? AND ? ORDER BY s.sale_date, s.id`,
       from, to,
@@ -1399,6 +1724,11 @@ export class Store {
   }
 
   // ---------- Backup ----------
+
+  // How many rows this program has added, changed or removed since it started.
+  changeCount() {
+    return this.one('SELECT total_changes() AS n').n;
+  }
 
   backupTo(filePath) {
     // VACUUM INTO writes a clean, consistent copy even while the database is open.

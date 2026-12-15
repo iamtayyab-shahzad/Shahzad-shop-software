@@ -28,6 +28,9 @@ function pickEntries(categories) {
   return out;
 }
 
+// Unsaved Add Stock is kept so leaving the screen does not lose it. Cleared when saved.
+const STOCK_DRAFT = 'shop.draft.addStock';
+
 export async function renderPurchase(el) {
   const [{ categories: cats }, { suppliers }] = await Promise.all([get('/api/catalog'), get('/api/suppliers')]);
   let categories = cats;
@@ -35,7 +38,9 @@ export async function renderPurchase(el) {
   const lines = []; // { variant, qty, cost }
 
   el.innerHTML = html`
-    <h1>Add Stock</h1>
+    <div class="title-row"><h1>Add Stock</h1>
+      <button type="button" id="clear-draft" class="secondary small" hidden>Clear and start again</button></div>
+    <p id="draft-note" class="status" hidden>Your unsaved stock is still here. Save it, or press "Clear and start again".</p>
     <div class="card">
       <div class="grid3">
         <label>Supplier *
@@ -66,16 +71,42 @@ export async function renderPurchase(el) {
   let paidTyped = false;
   let lineError = '';
 
+  // Put back unsaved stock, if there is one.
+  let draft = null;
+  try { draft = JSON.parse(localStorage.getItem(STOCK_DRAFT) || 'null'); } catch { draft = null; }
+  let draftPaid = null;
+  if (draft && draft.lines && draft.lines.length) {
+    for (const d of draft.lines) {
+      const e = entries.find((x) => x.kind === 'variant' && x.v.id === d.variantId);
+      if (e) lines.push({ variant: e.v, qty: d.qty, cost: d.cost });
+    }
+    if (draft.supplierId && suppliers.some((x) => x.id === draft.supplierId)) $('#supplier').value = String(draft.supplierId);
+    paidTyped = !!draft.paidTyped;
+    draftPaid = draft.paid;
+    if (lines.length) { $('#draft-note').hidden = false; $('#clear-draft').hidden = false; }
+  }
+  function saveDraft() {
+    if (!lines.length) { localStorage.removeItem(STOCK_DRAFT); $('#clear-draft').hidden = true; return; }
+    $('#clear-draft').hidden = false;
+    localStorage.setItem(STOCK_DRAFT, JSON.stringify({
+      lines: lines.map((l) => ({ variantId: l.variant.id, qty: l.qty, cost: l.cost })),
+      supplierId: Number($('#supplier').value) || null,
+      paidTyped, paid: $('#paid') ? $('#paid').value : null,
+    }));
+  }
+
   function updatePay() {
     $('#total').textContent = rs(total());
     const paidBox = $('#paid');
-    if (!paidBox) return;
+    if (!paidBox) { saveDraft(); return; }
+    if (paidTyped && draftPaid !== null) { paidBox.value = draftPaid; draftPaid = null; }
     if (!paidTyped) paidBox.value = moneyInput(total());
     try {
       const paid = readMoney(paidBox.value, 'Paid now', { allowEmpty: true });
       $('#credit-note').textContent = paid > total() ? 'Paid now is more than the total.'
         : paid < total() ? `Added to what the shop owes this supplier: ${rs(total() - paid)}` : 'Paid in full.';
     } catch (err) { $('#credit-note').textContent = err.message; }
+    saveDraft();
   }
 
   function renderPay() {
@@ -243,9 +274,16 @@ export async function renderPurchase(el) {
       lines: lines.map((l) => ({ variantId: l.variant.id, qty: l.qty, unitCost: l.cost })),
     };
     await post('/api/purchases', body);
+    localStorage.removeItem(STOCK_DRAFT);
     toast(`Stock saved. ${lines.reduce((a, l) => a + l.qty, 0)} item(s) added.`);
     go('#/products');
   });
+
+  $('#clear-draft').onclick = () => {
+    if (!confirm('Clear this unsaved stock and start again?')) return;
+    localStorage.removeItem(STOCK_DRAFT);
+    renderPurchase(el);
+  };
 
   renderPick();
   renderPay();
@@ -286,6 +324,7 @@ export async function renderSupplier(el, id) {
       <div class="grid3"><label>Amount paid<input type="text" id="amount" inputmode="decimal" placeholder="Up to ${moneyInput(s.owed)}"></label>
         <label>Date<input type="date" id="date" value="${today()}"></label><label>Note<input type="text" id="note"></label></div>
       <button type="button" id="pay">Save payment</button></div>` : ''}
+    ${returnCard(s)}
     <div class="card"><h2>Edit supplier</h2>
       <div class="grid3"><label>Name *<input type="text" id="name" value="${s.name}"></label>
         <label>Phone number *<input type="text" id="phone" inputmode="tel" value="${s.phone || ''}"></label></div>
@@ -304,7 +343,13 @@ export async function renderSupplier(el, id) {
         <thead><tr><th>Date</th><th>Note</th><th class="r">Amount</th></tr></thead>
         <tbody>${s.payments.map((p) => html`<tr><td>${niceDate(p.pay_date)}</td><td>${p.note || ''}</td>
           <td class="r ${p.amount < 0 ? 'good-text' : ''}">${p.amount < 0 ? `Money back ${rs(-p.amount)}` : rs(p.amount)}</td></tr>`)}</tbody></table>` : html`<p class="muted">Nothing yet.</p>`}</div>
-    </div>`.s;
+    </div>
+    ${s.returns.length ? html`<div class="card"><h2>Goods sent back</h2><table class="table">
+      <thead><tr><th>Date</th><th>Item</th><th class="r">How many</th><th class="r">Taken off bill</th><th>Note</th><th></th></tr></thead>
+      <tbody>${s.returns.map((r) => html`<tr><td>${niceDate(r.return_date)}</td><td>${r.label}</td><td class="r">${r.qty}</td>
+        <td class="r">${rs(r.amount)}</td><td>${r.note || ''}</td>
+        <td><button type="button" class="link danger" data-undo="${r.id}">Undo</button></td></tr>`)}</tbody></table></div>` : ''}`.s;
+  bindReturn(el, s, id);
   if ($('#pay')) {
     $('#pay').onclick = (e) => act(e.target, async () => {
       const amount = readMoney($('#amount').value, 'Amount paid');
@@ -325,5 +370,74 @@ export async function renderSupplier(el, id) {
     await del(`/api/suppliers/${id}`);
     toast('Supplier deleted');
     go('#/suppliers');
+  });
+}
+
+// ----- Send goods back to this supplier -----
+function returnCard(s) {
+  s.returnable = s.returnable || [];
+  s.returns = s.returns || [];
+  const items = s.returnable.filter((r) => r.canReturn > 0);
+  if (!s.returnable.length) return '';
+  return html`<div class="card"><h2>Send goods back to ${s.name}</h2>
+    ${items.length ? html`<p class="muted">Only goods bought from this supplier that are in the shop now.
+        The supplier takes their price off what the shop owes.</p>
+      <div class="grid3">
+        <label>Item<select id="rt-item">${items.map((r) => html`<option value="${r.variantId}">${r.label} (can send ${r.canReturn})</option>`)}</select></label>
+        <label>How many<input type="number" id="rt-qty" min="1" value="1"></label>
+        <label>Date<input type="date" id="rt-date" value="${today()}"></label>
+      </div>
+      <label>Note (optional)<input type="text" id="rt-note" placeholder="e.g. damaged piece"></label>
+      <div id="rt-preview"></div>
+      <button type="button" id="rt-btn">Send back</button>`
+    : html`<p class="muted">Nothing to send back: goods bought from this supplier are sold or already sent back.</p>`}
+  </div>`;
+}
+
+function bindReturn(el, s, id) {
+  $$('[data-undo]').forEach((b) => {
+    b.onclick = (e) => act(e.target, async () => {
+      if (!confirm('Undo this return?\nThe goods come back into the shop and the bill goes back up.')) return;
+      await del(`/api/supplier-returns/${b.dataset.undo}`);
+      toast('Return undone');
+      await renderSupplier(el, id);
+    });
+  });
+  if (!$('#rt-btn')) return;
+  const pick = () => s.returnable.find((r) => r.variantId === Number($('#rt-item').value));
+  const read = () => {
+    const r = pick();
+    const qty = readWhole($('#rt-qty').value, 'How many', { min: 1 });
+    if (qty > r.canReturn) throw new ApiError(`You can send back at most ${r.canReturn} of ${r.label}`);
+    const amount = qty === r.left ? r.costLeft : Math.round((r.costLeft * qty) / r.left);
+    return { r, qty, amount };
+  };
+  const show = () => {
+    let x;
+    try { x = read(); } catch (err) {
+      $('#rt-preview').innerHTML = html`<p class="bad-text">${err.message}</p>`.s;
+      $('#rt-btn').disabled = true;
+      return;
+    }
+    $('#rt-btn').disabled = false;
+    const back = Math.max(0, x.amount - Math.max(0, s.owed));
+    $('#rt-preview').innerHTML = html`<table class="sum">
+      <tr><td>Price for one (what you paid this supplier)</td><td class="r">${rs(x.r.priceForOne)}</td></tr>
+      <tr class="strong"><td>Taken off what the shop owes</td><td class="r">${rs(x.amount - back)}</td></tr>
+      ${back > 0 ? html`<tr class="strong"><td>Supplier gives back cash</td><td class="r good-text">${rs(back)}</td></tr>` : ''}
+      <tr><td>Shop will owe this supplier</td><td class="r">${rs(Math.max(0, s.owed - x.amount))}</td></tr>
+    </table>`.s;
+  };
+  $('#rt-item').onchange = show;
+  $('#rt-qty').oninput = show;
+  show();
+  $('#rt-btn').onclick = (e) => act(e.target, async () => {
+    const x = read();
+    if (!confirm(`Send back ${x.qty} x ${x.r.label} to ${s.name}?\nValue: ${rs(x.amount)}`)) return;
+    const res = await post(`/api/suppliers/${id}/returns`, {
+      variantId: x.r.variantId, qty: x.qty, date: readDate('#rt-date'), note: $('#rt-note').value,
+    });
+    alert(`Sent back. ${rs(res.offBill)} taken off the bill.` + (res.moneyBack > 0 ? `\nTake ${rs(res.moneyBack)} cash back from the supplier.` : ''));
+    await renderSupplier(el, id);
   });
 }

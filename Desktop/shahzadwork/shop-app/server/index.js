@@ -1,11 +1,13 @@
 // Local web server. Runs only on this computer (127.0.0.1). No internet needed.
 // Start with:  npm start   then open  http://127.0.0.1:3000
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store, BusinessError, localToday } from './store.js';
 import { evaluateLicense } from './license.js';
+import { getMachineCode } from './machine.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -20,6 +22,8 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 const BACKUP_KEEP = 60;
+// While the program stays open, a backup is made this often, but only if something changed.
+export const AUTO_BACKUP_HOURS = 6;
 
 // Routes that are allowed even when the license is not valid.
 const ALWAYS_ALLOWED_WRITES = new Set(['/api/license', '/api/backup', '/api/backup/test', '/api/settings/backup']);
@@ -31,7 +35,13 @@ export function dateRange(from, to) {
   return { from, to };
 }
 
-export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 0, host = '127.0.0.1' }) {
+export function createApp({
+  dataDir, publicKeyPem, todayFn = localToday, port = 0, host = '127.0.0.1',
+  autoBackupMs = AUTO_BACKUP_HOURS * 60 * 60 * 1000,
+  machineCode = getMachineCode,
+  // The packed .exe has no loose files: it gives its own readAsset('public/index.html') -> Buffer or null.
+  readAsset = null,
+}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbFile = path.join(dataDir, 'shop.db');
   const keyFile = path.join(dataDir, 'license.key');
@@ -53,12 +63,22 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       publicKeyPem,
       today: todayFn(),
       lastSeen: readClock(),
+      machine: machineCode(),
     });
     if (result.newLastSeen && result.newLastSeen !== readClock()) {
       fs.writeFileSync(clockFile, JSON.stringify({ lastSeen: result.newLastSeen }));
     }
     return result;
   }
+
+  const canChange = (lic) => ['valid', 'expiring'].includes(lic.state);
+  // Checked again by the database layer itself, right before anything is saved.
+  store.guard = () => {
+    const lic = licenseStatus();
+    if (!canChange(lic)) throw new BusinessError(lic.message);
+  };
+  // Lets the .exe know that a running program uses the same data folder.
+  const dataId = crypto.createHash('sha256').update(path.resolve(dataDir).toLowerCase()).digest('hex').slice(0, 16);
 
   // Second copy: a folder the owner chooses, e.g. inside Google Drive for desktop.
   const settingsFile = path.join(dataDir, 'settings.json');
@@ -114,6 +134,7 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       fs.rmSync(path.join(backupDir, old), { force: true });
     }
 
+    changesAtBackup = store.changeCount();
     const result = { file, reason, copied: false, copiedTo: null, copyError: null };
     const settings = readSettings();
     if (!settings.backupFolder) {
@@ -139,13 +160,34 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     return result;
   }
 
-  // Automatic backup once a day, when the program starts or is used.
-  function dailyBackupIfNeeded() {
+  // Rows changed when the last backup was made (counted by this run of the program).
+  let changesAtBackup = store.changeCount();
+
+  // When the program starts: back up if there is no backup today, or if the data was
+  // changed after the newest backup (for example the program was closed after a busy day).
+  function startBackupIfNeeded() {
     const today = todayFn();
-    const has = fs.readdirSync(backupDir).some((f) => f.startsWith(`shop-${today}-`));
-    if (!has) backupNow('daily');
+    const backups = fs.readdirSync(backupDir).filter((f) => /^shop-.*\.db$/.test(f));
+    const hasToday = backups.some((f) => f.startsWith(`shop-${today}-`));
+    const newest = backups.reduce((t, f) => Math.max(t, fs.statSync(path.join(backupDir, f)).mtimeMs), 0);
+    const dataTime = fs.statSync(dbFile).mtimeMs;
+    if (!hasToday) backupNow('daily');
+    else if (dataTime > newest + 1000) backupNow('start');
   }
-  dailyBackupIfNeeded();
+  startBackupIfNeeded();
+
+  // While the program stays open: every few hours, back up if anything changed.
+  function autoBackupIfChanged() {
+    if (store.changeCount() === changesAtBackup) return null;
+    try {
+      return backupNow('auto');
+    } catch (err) {
+      console.error(`Automatic backup failed: ${err.message}`);
+      return null;
+    }
+  }
+  const autoTimer = autoBackupMs > 0 ? setInterval(autoBackupIfChanged, autoBackupMs) : null;
+  if (autoTimer) autoTimer.unref();
 
   async function handleApi(req, res, url, body) {
     const send = (status, data) => {
@@ -161,19 +203,19 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     // Block changes when the license is not valid. Viewing still works.
     const lic = licenseStatus();
     const isWrite = method !== 'GET';
-    if (isWrite && !ALWAYS_ALLOWED_WRITES.has(url.pathname) && !['valid', 'expiring'].includes(lic.state)) {
+    if (isWrite && !ALWAYS_ALLOWED_WRITES.has(url.pathname) && !canChange(lic)) {
       return send(403, { error: lic.message, license: lic });
     }
 
     // ---- License and status ----
     if (url.pathname === '/api/status' && method === 'GET') {
-      return send(200, { license: lic, today, appName: 'Shop Manager' });
+      return send(200, { license: lic, today, appName: 'Shop Manager', machineCode: machineCode(), dataId });
     }
     if (url.pathname === '/api/license' && method === 'POST') {
       const key = String(body.key || '').trim();
       // Check the key before saving it.
-      const check = evaluateLicense({ key, publicKeyPem, today, lastSeen: readClock() });
-      if (check.state === 'invalid' || check.state === 'missing') {
+      const check = evaluateLicense({ key, publicKeyPem, today, lastSeen: readClock(), machine: machineCode() });
+      if (['invalid', 'missing', 'other-computer'].includes(check.state)) {
         return send(400, { error: check.message });
       }
       fs.writeFileSync(keyFile, key);
@@ -192,6 +234,7 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
         folder: s.backupFolder || null,
         problem: checkFolder(s.backupFolder || ''),
         lastBackup: s.lastBackup || null,
+        everyHours: AUTO_BACKUP_HOURS,
       });
     }
     if (url.pathname === '/api/settings/backup' && method === 'PUT') {
@@ -298,6 +341,12 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       store.deleteSupplier(id(2));
       return send(200, { ok: true });
     }
+    if (parts[1] === 'suppliers' && parts[3] === 'returns' && method === 'POST') {
+      return send(200, store.returnToSupplier(id(2), body));
+    }
+    if (parts[1] === 'supplier-returns' && parts.length === 3 && method === 'DELETE') {
+      return send(200, store.deleteSupplierReturn(id(2)));
+    }
     if (parts[1] === 'suppliers' && parts[3] === 'pay' && method === 'POST') {
       return send(200, { id: store.paySupplier(id(2), body) });
     }
@@ -314,13 +363,14 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
 
     // ---- Customers ----
     if (url.pathname === '/api/customers' && method === 'GET') {
+      if (q.get('full') === '1') return send(200, { customers: store.customersOverview(q.get('q') || '', todayFn()) });
       return send(200, { customers: store.listCustomers(q.get('q') || '') });
     }
     if (url.pathname === '/api/customers' && method === 'POST') {
       return send(200, { id: store.addCustomer(body) });
     }
     if (parts[1] === 'customers' && parts.length === 3 && method === 'GET') {
-      return send(200, store.customerDetail(id(2)));
+      return send(200, store.customerDetail(id(2), todayFn()));
     }
     if (parts[1] === 'customers' && parts.length === 3 && method === 'PUT') {
       store.updateCustomer(id(2), body);
@@ -330,7 +380,7 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     // ---- Sales ----
     if (url.pathname === '/api/sales' && method === 'GET') {
       const { from, to } = dateRange(q.get('from') || undefined, q.get('to') || undefined);
-      return send(200, { sales: store.listSales({ from, to }) });
+      return send(200, { sales: store.listSales({ from, to, status: q.get('status') || 'all', q: q.get('q') || '' }) });
     }
     if (url.pathname === '/api/sales' && method === 'POST') {
       return send(200, { id: store.addSale(body) });
@@ -382,6 +432,13 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
       rel = rel.slice('/shared'.length);
     }
     if (rel === '/' || rel === '') rel = '/index.html';
+    if (readAsset) {
+      const data = readAsset((base === sharedDir ? 'shared' : 'public') + rel);
+      res.writeHead(data ? 200 : 404, data
+        ? { 'Content-Type': MIME[path.extname(rel)] || 'application/octet-stream', 'Cache-Control': 'no-store' }
+        : {});
+      return res.end(data || 'Not found');
+    }
     const file = path.normalize(path.join(base, rel));
     if (!file.startsWith(base)) {
       res.writeHead(403);
@@ -427,10 +484,20 @@ export function createApp({ dataDir, publicKeyPem, todayFn = localToday, port = 
     server,
     backupNow,
     licenseStatus,
-    listen() {
-      return new Promise((resolve) => server.listen(port, host, () => resolve(server.address().port)));
+    dataId,
+    listen(onPort = port) {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(onPort, host, () => {
+          server.off('error', reject);
+          resolve(server.address().port);
+        });
+      });
     },
+    // Used by tests: runs the every-few-hours check now.
+    autoBackupIfChanged,
     close() {
+      if (autoTimer) clearInterval(autoTimer);
       return new Promise((resolve) => server.close(() => { store.close(); resolve(); }));
     },
   };

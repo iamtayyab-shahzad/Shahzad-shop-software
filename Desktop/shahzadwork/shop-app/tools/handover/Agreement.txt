@@ -1,0 +1,17 @@
+SOFTWARE AGREEMENT - SHOP MANAGER
+
+Shop name:      ________________________________
+Shop owner:     ________________________________
+Provider:       ________________________________
+Date:           ____________     Price: Rs ____________
+Computer code:  ________________________________
+
+1. This software is for this shop only, on the computer with the code above.
+2. The shop may not copy, sell, rent or give the software or its license key to anyone else.
+3. The shop may not open, change or copy the code of the software.
+4. The records in the software belong to the shop.
+5. The shop keeps a backup copy outside this computer (Google Drive or USB).
+   The provider is not responsible for records lost because there was no backup.
+6. A new computer or a fresh Windows needs a new license key from the provider.
+
+Shop owner's signature: ____________________     Provider's signature: ____________________

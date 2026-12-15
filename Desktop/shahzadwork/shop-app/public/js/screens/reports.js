@@ -54,10 +54,11 @@ export async function render(el) {
     $('#out').innerHTML = html`
       <h2>${from === to ? niceDate(from) : `${niceDate(from)} to ${niceDate(to)}`}</h2>
       <div class="card"><h3>Sales</h3><div class="nums">
-        ${numberCard('Number of sales', String(s.salesCount))}
+        ${numberCard('Number of sales', String(s.salesCount), s.returnedCount ? `Not counting ${s.returnedCount} returned` : '')}
         ${numberCard('Cash sales', rs(s.cashSalesValue))}
         ${numberCard('Installment sales', rs(s.installmentSalesValue), 'Advance + total to pay in months')}
-        ${numberCard('Profit', rs(s.profit), 'Counted at the time of sale', s.profit < 0 ? 'bad' : 'good')}
+        ${numberCard('Profit on sales', rs(s.profit), 'On the day of each sale (returns and month changes included)', s.profit < 0 ? 'bad' : 'good')}
+        ${numberCard('Profit after expenses', rs(s.netProfit), `Profit on sales minus expenses ${rs(s.expenses)}`, s.netProfit < 0 ? 'bad' : 'good')}
       </div></div>
       <div class="card"><h3>Money in and out (cash in hand)</h3>
         <table class="sum">
@@ -65,9 +66,10 @@ export async function render(el) {
           <tr><td>Money given back to customers</td><td class="r">- ${rs(s.refunds)}</td></tr>
           <tr><td>Expenses</td><td class="r">- ${rs(s.expenses)}</td></tr>
           <tr><td>Paid for stock at purchase time</td><td class="r">- ${rs(s.stockBoughtPaid)}</td></tr>
-          <tr><td>Paid to suppliers (old credit)</td><td class="r">- ${rs(s.supplierPaid)}</td></tr>
+          <tr><td>Paid to suppliers (old credit, minus money they gave back)</td><td class="r">${s.supplierPaid < 0 ? `+ ${rs(-s.supplierPaid)}` : `- ${rs(s.supplierPaid)}`}</td></tr>
           <tr class="strong"><td>Cash left (in minus out)</td><td class="r big-num ${s.netCash < 0 ? 'bad-text' : ''}">${rs(s.netCash)}</td></tr>
         </table>
+        ${s.supplierReturns > 0 ? html`<p class="muted">Goods sent back to suppliers: ${rs(s.supplierReturns)} (taken off what the shop owes them).</p>` : ''}
         <p class="muted">Profit and cash are different: with installments, profit is counted on the sale day but the money comes month by month.</p>
       </div>
       <div class="card"><h3>Right now</h3><div class="nums">
@@ -77,10 +79,11 @@ export async function render(el) {
         ${numberCard('Stock (cash price)', rs(s.stockAtPrice))}
       </div></div>
       <div class="card"><h3>Sales list</h3>${data.sales.length ? html`<table class="table">
-        <thead><tr><th>#</th><th>Date</th><th>Customer</th><th>Type</th><th class="r">Cash price</th><th class="r">Total to pay</th><th class="r">Cost</th></tr></thead>
+        <thead><tr><th>#</th><th>Date</th><th>Customer</th><th>Type</th><th class="r">Cash price</th><th class="r">Total to pay</th><th class="r">Cost</th><th class="r">Profit</th></tr></thead>
         <tbody>${data.sales.map((x) => html`<tr><td><a href="#/sale/${x.id}">${x.id}</a></td><td>${niceDate(x.sale_date)}</td>
-          <td>${x.customer_name || 'Walk-in'}</td><td>${x.sale_type === 'cash' ? 'Cash' : 'Installments'}</td>
-          <td class="r">${rs(x.cash_total)}</td><td class="r">${rs(x.total_to_pay)}</td><td class="r">${rs(x.cost_total)}</td></tr>`)}</tbody></table>`
+          <td>${x.customer_name || 'Walk-in'}</td><td>${x.sale_type === 'cash' ? 'Cash' : 'Installments'}${x.returned_on ? html` <span class="pill muted">Returned</span>` : ''}</td>
+          <td class="r">${rs(x.cash_total)}</td><td class="r">${rs(x.total_to_pay)}</td><td class="r">${rs(x.cost_total)}</td>
+          <td class="r">${rs(x.profit)}</td></tr>`)}</tbody></table>`
         : html`<p class="muted">No sales.</p>`}</div>
       <div class="card"><h3>Expenses list</h3>${data.expenses.length ? html`<table class="table">
         <thead><tr><th>Date</th><th>What for</th><th class="r">Amount</th></tr></thead>
@@ -108,15 +111,15 @@ export async function render(el) {
     const rows = [
       ['Report', `${s.from} to ${s.to}`], [],
       ['Number of sales', s.salesCount], ['Cash sales', money(s.cashSalesValue)],
-      ['Installment sales', money(s.installmentSalesValue)], ['Profit', money(s.profit)],
+      ['Installment sales', money(s.installmentSalesValue)], ['Profit on sales', money(s.profit)], ['Expenses', money(s.expenses)], ['Profit after expenses', money(s.netProfit)],
       ['Money received', money(s.cashIn + s.refunds)], ['Given back to customers', money(s.refunds)],
-      ['Expenses', money(s.expenses)], ['Paid for stock', money(s.stockBoughtPaid)],
+      ['Paid for stock', money(s.stockBoughtPaid)],
       ['Paid to suppliers', money(s.supplierPaid)], ['Cash left', money(s.netCash)],
       ['Customers still owe', money(s.receivables)], ['Shop owes suppliers', money(s.supplierOwed)],
       ['Goods in shop (bought price)', money(s.stockAtCost)], [],
-      ['Sale #', 'Date', 'Customer', 'Type', 'Cash price', 'Total to pay', 'Cost'],
+      ['Sale #', 'Date', 'Customer', 'Type', 'Cash price', 'Total to pay', 'Cost', 'Profit', 'Returned on'],
       ...last.sales.map((x) => [x.id, x.sale_date, x.customer_name || 'Walk-in', x.sale_type,
-        money(x.cash_total), money(x.total_to_pay), money(x.cost_total)]),
+        money(x.cash_total), money(x.total_to_pay), money(x.cost_total), money(x.profit), x.returned_on || '']),
       [], ['Expense date', 'What for', 'Amount'],
       ...last.expenses.map((x) => [x.expense_date, x.title, money(x.amount)]),
     ];

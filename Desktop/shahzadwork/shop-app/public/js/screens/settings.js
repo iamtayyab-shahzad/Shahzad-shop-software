@@ -32,13 +32,17 @@ export async function render(el) {
     <h1>Settings</h1>
     <div class="card"><h2>License</h2>
       <div class="status ${licKind}">${describeLicense(lic)}</div>
+      <p>Computer code: <strong id="machine-code">${status.machineCode || 'not available'}</strong>
+        <button type="button" class="secondary" id="copy-code">Copy code</button></p>
+      <p class="muted">The license key works on this computer only. To get a key, send this code to your software provider.</p>
       <label>New license key<textarea id="key" rows="3" placeholder="Paste the key you received here"></textarea></label>
       <button type="button" id="save-key" class="always">Save license key</button></div>
 
     <div class="card"><h2>Backup</h2>
       <div class="status ${folderWarn ? 'bad' : info.kind}">${info.text}${folderWarn ? ` Warning: ${folderWarn}` : ''}</div>
-      <p class="muted">A backup is made automatically every day when the program starts.
-        Each backup is also copied to the folder below (for example your Google Drive folder),
+      <p class="muted">Backups are made automatically: when the program starts, and then every
+        ${backup.everyHours || 6} hours while it stays open (only if something was added or changed).
+        You do not need to press anything. Each backup is also copied to the folder below (for example your Google Drive folder),
         so your records are safe even if this computer breaks.</p>
       <label>Backup folder (for example G:\\My Drive\\ShopBackups)
         <input type="text" id="folder" value="${backup.folder || ''}"></label>
@@ -47,6 +51,10 @@ export async function render(el) {
         <button type="button" class="secondary" id="backup-now">Make a backup now</button>
       </div></div>`.s;
 
+  $('#copy-code').onclick = (e) => act(e.target, async () => {
+    await navigator.clipboard.writeText($('#machine-code').textContent);
+    toast('Computer code copied.');
+  });
   $('#save-key').onclick = (e) => act(e.target, async () => {
     const r = await post('/api/license', { key: $('#key').value });
     toast(describeLicense(r.license));

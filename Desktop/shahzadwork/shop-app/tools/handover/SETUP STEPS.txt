@@ -1,0 +1,64 @@
+SHOP MANAGER - SETUP STEPS (for you, the provider)
+==================================================
+
+BEFORE YOU GO
+  - Copy the folder "1 - COPY TO SHOP (USB)" to a USB stick.
+  - The shop computer needs: Windows 10 or 11, 64-bit, and Chrome or Edge.
+    No internet and no other program is needed.
+  - You make the license key on YOUR computer. Take your laptop with you,
+    or keep it on at home with someone who can run the key maker.
+    The key maker is here:  Desktop\shahzadwork\shop-app\Make License Key.cmd
+  - NEVER copy the shop-app folder or private-key.pem to the shop.
+    Keep a safe copy of private-key.pem for yourself. If you lose it,
+    you cannot make new keys for this program.
+
+AT THE SHOP (about 10 minutes)
+  1. Copy the USB folder to the shop computer's Desktop and open it.
+  2. Double-click INSTALL.
+     If Windows says "Windows protected your PC": More info > Run anyway.
+     The window shows the Computer code, like ABCD-EFGH-JKMN.
+     The program opens in the browser.
+  3. On your laptop, double-click "Make License Key.cmd".
+     Type the Computer code, the shop name, and the last day
+     (or press Enter for lifetime). The key is copied for you.
+  4. Send the key to the shop computer (WhatsApp Web, or a text file on USB).
+  5. In the program: Settings > paste the key > "Save license key".
+     It must show "Licensed to ..." in green.
+  6. Backup: make a folder inside Google Drive on that computer, or on a USB
+     disk that stays connected. In Settings type that folder, press
+     "Save folder", then "Make a backup now".
+     It must say "Backup saved here and in the backup folder".
+  7. Check the computer's date and time are correct.
+  8. Let the shop owner add one real category, product and stock entry
+     with you watching. Show him the Shop Guide.
+  9. Delete the install folder from the shop Desktop. Take the USB with you.
+
+WHERE THINGS ARE ON THE SHOP COMPUTER
+  Program:   C:\ShopManager\ShopManager.exe
+  Records:   C:\ShopManager\data      (NEVER delete this folder)
+  Backups:   C:\ShopManager\data\backups
+  Errors:    C:\ShopManager\data\error-log.txt  (only if something went wrong)
+
+TO SEND AN UPDATE LATER
+  Build a new ShopManager.exe (in shop-app:  npm run build:exe), put it in
+  "files", and run INSTALL again on the shop computer. Records and the license stay.
+
+NEW COMPUTER, NEW WINDOWS, OR A BROKEN COMPUTER
+  1. Run INSTALL on the new computer, then close the program window.
+  2. In C:\ShopManager\data delete shop.db, shop.db-wal and shop.db-shm
+     (only on this NEW computer, where they are empty).
+  3. Copy the newest backup file there (shop-backup-....db) and rename it to shop.db
+  4. Open the program. It shows a new Computer code: make a new key for it.
+
+IF WINDOWS BLOCKS THE PROGRAM
+  - Antivirus removed it: in the antivirus, allow the folder C:\ShopManager,
+    then run INSTALL again.
+  - "Smart App Control" blocks it (some new Windows 11 computers): it has no
+    "run anyway" button. The owner can turn it off in Windows Security >
+    App & browser control > Smart App Control. On many computers it cannot be
+    turned on again without reinstalling Windows, so the owner must decide.
+
+THE LOCK
+  - The key works on one computer only. A copy on another computer only shows
+    records. It cannot add or change anything.
+  - Setting the computer date back also blocks changes until the date is right.

@@ -240,6 +240,8 @@ export function readDate(sel, label = 'Date') {
   const el = $(sel);
   const v = el ? el.value : '';
   if (!v) throw new ApiError(`${label}: type a correct date, like ${typedDate(today())}, or choose it from the calendar`);
+  // A date after today is almost always a typing mistake (for example 2027 instead of 2026).
+  if (v > today()) throw new ApiError(`${label} cannot be after today (${typedDate(today())}). Please check the date`);
   return v;
 }
 

@@ -4,8 +4,10 @@
 // shop sees the license status and expiry date on the Settings screen.
 //
 // Key format:  SHOP1.<base64url of JSON payload>.<base64url of signature>
-// Payload:     { v: 1, shop: "Shop name", issued: "2026-12-12", expires: "2026-12-17" | null }
+// Payload:     { v: 1, shop: "Shop name", issued: "2026-12-12", expires: "2026-12-17" | null,
+//                machine: "ABCD-EFGH-JKMN" }
 //              expires null = lifetime license.
+//              machine = the Computer code the key was made for (see machine.js).
 import crypto from 'node:crypto';
 
 const PREFIX = 'SHOP1';
@@ -50,10 +52,10 @@ export function daysBetween(from, to) {
 }
 
 // Decides the state of the license.
-// states: missing | invalid | clock-error | expired | valid | expiring
+// states: missing | invalid | other-computer | clock-error | expired | valid | expiring
 // lastSeen: the latest date the program has run on this computer (stops
 // the clock from being set back to keep an expired license running).
-export function evaluateLicense({ key, publicKeyPem, today, lastSeen }) {
+export function evaluateLicense({ key, publicKeyPem, today, lastSeen, machine }) {
   if (!key) {
     return { state: 'missing', message: 'No license key entered yet.' };
   }
@@ -62,6 +64,16 @@ export function evaluateLicense({ key, publicKeyPem, today, lastSeen }) {
     payload = readKey(key, publicKeyPem);
   } catch (err) {
     return { state: 'invalid', message: err.message };
+  }
+  // A key works only on the computer it was made for. Records can still be viewed and backed up.
+  if (!machine || payload.machine !== machine) {
+    return {
+      state: 'other-computer',
+      shop: payload.shop,
+      message: machine
+        ? `This license key is not for this computer. Send the Computer code ${machine} to your software provider to get a key for it.`
+        : 'This computer did not give its Computer code. Restart the computer and open the program again.',
+    };
   }
   if (lastSeen && today < lastSeen) {
     return {

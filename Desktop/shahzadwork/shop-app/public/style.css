@@ -203,3 +203,40 @@ button.big-action:hover { background: #156331; }
 .stock-sum { background: #f3f8f4; border-radius: 8px; padding: 10px 14px; margin: 10px 0 14px; display: flex; flex-direction: column; gap: 4px; font-size: 17px; }
 
 [hidden] { display: none !important; }
+
+/* Sale page: month-by-month and money received side by side; action cards in a row */
+.side-tables { align-items: start; }
+.action-cards { align-items: start; gap: 0 16px; }
+.action-cards .card { height: calc(100% - 16px); }
+
+/* Home: 8 boxes, all the same size, 4 per row */
+.home-nums { grid-template-columns: repeat(4, 1fr); grid-auto-rows: 1fr; }
+@media (max-width: 1000px) { .home-nums { grid-template-columns: repeat(2, 1fr); } }
+
+/* A box with a value that cannot be saved (for example a price below the supplier price) */
+input.bad-input { border-color: #c0392b; background: #fdecea; }
+
+/* Sales page: compact filter bar */
+.sales-bar { padding: 14px 16px; }
+.seg { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.seg-btn { background: #f1f4f8; color: #33414f; border: 1px solid #dde3ea; border-radius: 20px;
+  padding: 6px 14px; font-size: 15px; font-weight: 600; cursor: pointer; }
+.seg-btn:hover { background: #e6ecf3; }
+.seg-btn.on { background: #1f4e8c; color: #fff; border-color: #1f4e8c; }
+.sales-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.search-box { flex: 1 1 280px; display: flex; align-items: center; gap: 6px; border: 1px solid #d5dce4;
+  border-radius: 8px; padding: 0 10px; background: #fff; }
+.search-box span { opacity: .55; font-size: 15px; }
+.search-box input { border: 0; outline: 0; margin: 0; padding: 8px 2px; font-size: 15px; flex: 1; width: auto; background: transparent; }
+.search-box:focus-within { border-color: #1f4e8c; box-shadow: 0 0 0 2px #1f4e8c22; }
+.sales-tools label.mini { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; font-weight: 600; color: #56626e; }
+.sales-tools label.mini .datefield input.date-text { min-width: 115px; width: 115px; padding: 7px 8px; font-size: 14px; }
+.sales-tools label.mini .datefield .date-btn { padding: 5px 8px; font-size: 15px; }
+.sales-tools #clear-dates { font-size: 14px; }
+.sales-count { display: flex; gap: 22px; font-size: 15px; color: #56626e; margin-bottom: 8px; }
+.sales-count b { color: #1d2733; }
+.sales-tools label.mini .datefield { margin-top: 0; flex-wrap: nowrap; }
+
+/* Profit lines on the sale page */
+.sum tr.profit-row td { background: #eef8f1; color: #1b6b35; }
+.sum tr.profit-row:first-of-type td, .sum tr.profit-row.strong td { border-top: 2px solid #cfe9d7; }

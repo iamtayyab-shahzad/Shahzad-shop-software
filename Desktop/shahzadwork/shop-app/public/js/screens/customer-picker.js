@@ -2,8 +2,8 @@
 import { get, post, html, $, act, toast, val } from '../lib.js';
 
 // Puts the picker inside `box`. onPick(customer|null) is called when the choice changes.
-export function customerPicker(box, onPick) {
-  let chosen = null;
+export function customerPicker(box, onPick, initial = null) {
+  let chosen = initial;
 
   function showChosen() {
     box.innerHTML = html`<div class="chosen">
@@ -74,6 +74,6 @@ export function customerPicker(box, onPick) {
     });
   }
 
-  showSearch();
+  if (chosen) showChosen(); else showSearch();
   return { get: () => chosen };
 }

@@ -429,7 +429,8 @@ export async function renderProduct(el, productId) {
   });
 
   // ----- Fix or delete a stock entry ("Bought from") -----
-  const moneyBackText = (r) => (r.moneyBack > 0 ? ` The shop had paid more than it owes: ${rs(r.moneyBack)} counted as money back from the supplier.` : '');
+  const moneyBackText = (r) => (r.movedToOtherBills > 0 ? ` ${rs(r.movedToOtherBills)} already paid on this entry now counts towards this supplier's other bills.` : '')
+    + (r.moneyBack > 0 ? ` The shop had paid more than it owes: ${rs(r.moneyBack)} counted as money back from the supplier.` : '');
   $$('[data-pi-edit]').forEach((b) => {
     b.onclick = () => { const row = $(`[data-pi-row="${b.dataset.piEdit}"]`); row.hidden = !row.hidden; if (!row.hidden) $('[data-pi-qty]', row).oninput(); };
   });
